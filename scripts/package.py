@@ -38,7 +38,7 @@ def main() -> int:
         print(f'未找到可执行文件：{exe}', file=sys.stderr)
         return 1
     (DIST / '使用说明.txt').write_text(USAGE, encoding='utf-8-sig')
-    out = ROOT / 'dist' / f'{APP_NAME}-windows-x64.zip'
+    out = ROOT / 'dist' / 'ECL-Agent-windows-x64.zip'
     if out.exists():
         out.unlink()
     n = 0

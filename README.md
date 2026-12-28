@@ -23,9 +23,9 @@
 
 ### 方式一：Windows 绿色版（推荐）
 
-1. 直接到 [Releases](https://github.com/bigbrother303/ecl-agent/releases) 下载 **`ECL计量Agent-windows-x64.zip`**；
-   或在仓库 **Actions** 页面进入最近一次成功的 `test-and-build-windows` 运行，下载 artifact `ECL计量Agent-windows-x64`（artifact 外层会再包一层 zip，解压后取里面的 `ECL计量Agent-windows-x64.zip`）。
-2. 解压 **`ECL计量Agent-windows-x64.zip`** 得到 `ECL计量Agent/` 文件夹（先解外层 zip，若是 Release 资源本身就是成品 zip），双击文件夹里的 **`ECL计量Agent.exe`**（首次启动会打开浏览器页面 `http://127.0.0.1:8765`）。
+1. 直接到 [Releases](https://github.com/bigbrother303/ecl-agent/releases) 下载 **`ECL-Agent-windows-x64.zip`**；
+   或在仓库 **Actions** 页面进入最近一次成功的 `test-and-build-windows` 运行，下载 artifact `ECL计量Agent-windows-x64`（artifact 外层会再包一层 zip，解压后取里面的 `ECL-Agent-windows-x64.zip`）。
+2. 解压 **`ECL-Agent-windows-x64.zip`** 得到 `ECL计量Agent/` 文件夹（先解外层 zip，若是 Release 资源本身就是成品 zip），双击文件夹里的 **`ECL计量Agent.exe`**（首次启动会打开浏览器页面 `http://127.0.0.1:8765`）。
 3. 把任意 Excel/CSV 拖进页面，或点「用示例数据试跑」。
 
 > 未签名 exe 首次运行可能被 SmartScreen / 杀毒软件提示，属未签名程序的常见误报，选择「仍要运行」即可。
@@ -137,7 +137,7 @@ GitHub Actions 在每次 push / PR 时自动跑测试；测试通过后由 `wind
 pip install -r requirements.txt pyinstaller
 pyinstaller --noconfirm --clean ECL-Agent.spec
 python scripts/package.py
-# 产物：dist\ECL计量Agent-windows-x64.zip
+# 产物：dist\ECL-Agent-windows-x64.zip
 ```
 
 构建说明：不包含 Langflow / LangChain；PyInstaller 关闭 UPX 以降低杀毒误报；`datas` 把 `web/data/docs` 打进 `_internal`，exe 同级的 `outputs/` 与 `logs/` 为可写工作目录。
