@@ -183,14 +183,31 @@ def _rate_to_decimal(v, mode: str = 'auto') -> float | None:
 
 
 def _sniff_csv_sep(text: str) -> str:
-    """从前若干行猜分隔符，避免首行是单列标题时误判。"""
+    """从前若干行猜分隔符；按“列数一致性”评分，避免金额千分位逗号干扰。"""
+    import csv as _csv
     lines = [ln for ln in text.splitlines() if ln.strip()][:30]
     if not lines:
         return ','
-    counts = {sep: sum(ln.count(sep) for ln in lines) for sep in (',', '\t', ';', '|')}
-    best_sep, best_n = max(counts.items(), key=lambda kv: kv[1])
-    return best_sep if best_n > 0 else ','
-
+    best_sep, best_score = ',', (0.0, 0, 0)
+    for sep in (',', '\t', ';', '|'):
+        counts = []
+        for ln in lines:
+            try:
+                n = len(next(_csv.reader([ln], delimiter=sep, quotechar='"')))
+            except Exception:  # noqa: BLE001
+                n = 0
+            if n > 1:
+                counts.append(n)
+        if not counts:
+            continue
+        freq_map: dict[int, int] = {}
+        for n in counts:
+            freq_map[n] = freq_map.get(n, 0) + 1
+        mode_n, freq = max(freq_map.items(), key=lambda kv: (kv[1], kv[0]))
+        score = (round(freq / len(lines), 4), freq, mode_n)
+        if score > best_score:
+            best_sep, best_score = sep, score
+    return best_sep
 
 def read_workbook(path: str | Path) -> dict[str, pd.DataFrame]:
     """读取工作簿全部 sheet 为无表头的原始网格（自动清理全空行列）。"""
@@ -732,6 +749,8 @@ def test_ai(settings: dict) -> tuple[bool, str]:
                'messages': [{'role': 'user', 'content': 'ping'}]}
     try:
         data = _post_json(_chat_url(base_url), api_key, payload, timeout=25, with_json_format=False)
+        if not isinstance(data, dict):
+            return False, f'接口返回的不是 JSON 对象：{str(data)[:200]}'
         if data.get('choices'):
             return True, '连接成功，模型可用'
         return False, f'接口返回异常：{str(data)[:200]}'

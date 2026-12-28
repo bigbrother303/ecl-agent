@@ -28,7 +28,6 @@ from email.policy import default as email_default
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = '3.4.0'
 IS_WIN = platform.system() == 'Windows'
 IS_MAC = platform.system() == 'Darwin'
 
@@ -58,6 +57,21 @@ def _pick_work_dir(preferred: Path) -> Path:
 
 
 WORK_DIR = _pick_work_dir(WORK_DIR)
+
+
+def _read_app_version() -> str:
+    for p in (RES_DIR / 'VERSION', Path(__file__).resolve().parent.parent / 'VERSION'):
+        try:
+            if p.is_file():
+                v = p.read_text(encoding='utf-8').strip()
+                if v:
+                    return v
+        except Exception:  # noqa: BLE001
+            pass
+    return '0.0.0'
+
+
+APP_VERSION = _read_app_version()
 CORE_DIR = RES_DIR / 'core'
 WEB_DIR = RES_DIR / 'web'
 DATA_DIR = RES_DIR / 'data'
@@ -171,13 +185,28 @@ def public_settings(settings: dict | None = None) -> dict:
     }
 
 
+def _atomic_write_text(path: Path, text: str, mode: int | None = None):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f'.{path.name}.{uuid.uuid4().hex}.tmp')
+    try:
+        tmp.write_text(text, encoding='utf-8')
+        if mode is not None:
+            try:
+                os.chmod(tmp, mode)
+            except Exception:  # noqa: BLE001
+                pass
+        os.replace(tmp, path)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def save_settings(settings: dict):
     clean = {k: str(settings.get(k) or '') for k in DEFAULT_SETTINGS}
-    CONFIG_FILE.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding='utf-8')
-    try:
-        os.chmod(CONFIG_FILE, 0o600)
-    except Exception:  # noqa: BLE001
-        pass
+    _atomic_write_text(CONFIG_FILE, json.dumps(clean, ensure_ascii=False, indent=2), mode=0o600)
 
 
 def load_history() -> list[dict]:
@@ -197,7 +226,7 @@ def append_history(rec: dict):
         hist.insert(0, sanitize(rec))
         hist = hist[:30]
         try:
-            HISTORY_FILE.write_text(json.dumps(hist, ensure_ascii=False, indent=1), encoding='utf-8')
+            _atomic_write_text(HISTORY_FILE, json.dumps(hist, ensure_ascii=False, indent=1))
         except Exception:  # noqa: BLE001
             pass
 
@@ -233,7 +262,7 @@ def load_workspace() -> dict:
 def save_workspace(state: dict):
     ws_dir, _ = _workspace_dirs()
     state['updated_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
-    (ws_dir / 'workspace.json').write_text(json.dumps(sanitize(state), ensure_ascii=False, indent=1), encoding='utf-8')
+    _atomic_write_text(ws_dir / 'workspace.json', json.dumps(sanitize(state), ensure_ascii=False, indent=1))
 
 
 def _doc_paths(state: dict) -> dict[str, Path]:
@@ -550,6 +579,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Type', ctype)
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Cache-Control', 'no-store')
+            self._write_security_headers()
             if extra:
                 for k, v in extra.items():
                     self.send_header(k, v)
@@ -558,6 +588,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+    def _write_security_headers(self):
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('X-Frame-Options', 'DENY')
+        self.send_header('Content-Security-Policy', "frame-ancestors 'none'")
+        self.send_header('Referrer-Policy', 'no-referrer')
 
     def _json(self, obj, code: int = 200):
         self._send(code, jdumps(obj).encode('utf-8'))
@@ -656,8 +692,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({'ok': True, **ecl_local_llm.status(WORK_DIR, RES_DIR)})
             if path == '/api/download':
                 name = (qs.get('name') or [''])[0]
+                base = OUT_DIR.resolve()
                 p = (OUT_DIR / name).resolve()
-                if not p.is_relative_to(OUT_DIR.resolve()) or not p.exists() or p.is_dir():
+                if not p.is_relative_to(base) or not p.is_file():
+                    return self._send(404, b'not found', 'text/plain; charset=utf-8')
+                rel = p.relative_to(base)
+                if (any(part in ('uploads', 'workspace') for part in rel.parts)
+                        or p.suffix.lower() not in ('.xlsx', '.docx', '.pptx', '.md', '.txt', '.csv')
+                        or p.name in ('history.json', 'backtest_latest.json')):
                     return self._send(404, b'not found', 'text/plain; charset=utf-8')
                 return self._serve_file(p, download_name=p.name)
             if path == '/api/run/stream':
@@ -818,7 +860,7 @@ class Handler(BaseHTTPRequestHandler):
         st0 = ecl_local_llm.status(WORK_DIR, RES_DIR)
         if (st0.get('running') or st0.get('starting')) and st0.get('model') == target.name:
             return self._json({'ok': False, 'error': '该模型正在运行，请先停止本地模型再重新导入同名文件'})
-        tmp = target.with_name(target.name + '.part')
+        tmp = target.with_name(f'.{target.name}.{uuid.uuid4().hex}.part')
         got = 0
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -1011,6 +1053,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Cache-Control', 'no-cache')
         self.send_header('Connection', 'close')
         self.send_header('X-Accel-Buffering', 'no')
+        self._write_security_headers()
         self.end_headers()
         try:
             while True:
@@ -1190,6 +1233,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Cache-Control', 'no-cache')
         self.send_header('Connection', 'close')
         self.send_header('X-Accel-Buffering', 'no')
+        self._write_security_headers()
         self.end_headers()
         try:
             while True:

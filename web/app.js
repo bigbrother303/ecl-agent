@@ -919,7 +919,7 @@
       <div class="drawer-kv"><div class="k">文件名</div><div class="v">${esc(d.file_name)}</div></div>
       <div class="drawer-kv"><div class="k">工作表</div><div class="v">${esc(info.sheet)}</div></div>
       <div class="drawer-kv"><div class="k">表头 / 单位</div><div class="v">第 ${info.header_row} 行 · ${esc(info.unit)}${m.default_year ? ' · 默认年份 ' + esc(m.default_year) : ''}</div></div>
-      <div class="drawer-kv"><div class="k">识表方式</div><div class="v">${d.mode === 'ai' ? 'AI 语义识表' : d.mode === 'manual' ? '手动字段映射' : '内置规则识表'}</div></div>
+      <div class="drawer-kv"><div class="k">识表方式</div><div class="v">${d.mode === 'ai' ? 'AI 语义识表' : d.mode === 'manual' ? '手动字段映射' : d.mode === 'workspace' ? '证据工作区' : '内置规则识表'}</div></div>
       <div class="drawer-kv"><div class="k">解析行数</div><div class="v">${info.n_rows} 行有效（跳过 ${info.skipped_rows ?? 0} 行标题/合计/说明行）</div></div>
       <h4>字段映射</h4>
       ${cols || '<p>尚未映射任何字段</p>'}`;

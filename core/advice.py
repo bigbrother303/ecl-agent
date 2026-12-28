@@ -274,19 +274,37 @@ def _normalize_ai_advice(obj: dict, model: str, ctx: dict | None = None) -> dict
     }
 
 
+def _compact_context_text(ctx: dict) -> str:
+    """把上下文压缩到 MAX_CONTEXT_CHARS 内且保持为合法 JSON（不截断字符串）。"""
+    def dumps(obj):
+        return json.dumps(obj, ensure_ascii=False, separators=(',', ':'))
+    text = dumps(ctx)
+    if len(text) <= MAX_CONTEXT_CHARS:
+        return text
+    for n_res in (40, 20, 10, 5, 3, 0):
+        for n_ev in (20, 10, 5, 2, 0):
+            small = dict(ctx)
+            small['results_top'] = list(ctx.get('results_top', []))[:n_res]
+            small['evidence'] = list(ctx.get('evidence', []))[:n_ev]
+            small['errors'] = list(ctx.get('errors', []))[:10]
+            text = dumps(small)
+            if len(text) <= MAX_CONTEXT_CHARS:
+                return text
+    small = dict(ctx)
+    small['results_top'] = []
+    small['evidence'] = []
+    small['errors'] = []
+    small['method_notes'] = list(ctx.get('method_notes', []))[:3]
+    return dumps(small)
+
+
 def _ai_advice(ctx: dict, settings: dict) -> dict:
     base_url = (settings.get('ai_base_url') or '').strip()
     api_key = (settings.get('ai_api_key') or '').strip()
     model = (settings.get('ai_model') or '').strip()
     if not (base_url and api_key and model):
         raise si.AIError('未配置 AI 接口（Base URL / API Key / 模型名）')
-    ctx_text = json.dumps(ctx, ensure_ascii=False)
-    if len(ctx_text) > MAX_CONTEXT_CHARS:
-        # 压缩：保留 stats/errors/前若干结果与证据
-        small = dict(ctx)
-        small['results_top'] = ctx.get('results_top', [])[:20]
-        small['evidence'] = ctx.get('evidence', [])[:10]
-        ctx_text = json.dumps(small, ensure_ascii=False)[:MAX_CONTEXT_CHARS]
+    ctx_text = _compact_context_text(ctx)
     payload = {
         'model': model, 'temperature': 0,
         'messages': [{'role': 'system', 'content': SYSTEM_PROMPT},

@@ -134,14 +134,29 @@ def test_report_failure_is_written_to_log(tmp_path, monkeypatch):
     assert 'PPT 报告生成失败' in text
 
 
-def test_version_consistency_across_sources():
-    """版本号在 server / installer / workflow / README 中保持一致，避免发版时半途漏改。"""
+def test_version_consistency_across_sources(tmp_path):
+    """VERSION 为单一来源：server/installer/workflow/README 与同步脚本一致。"""
     import re
-    version = __import__('app.server', fromlist=['APP_VERSION']).APP_VERSION
+    import shutil
+    version = (ROOT / 'VERSION').read_text(encoding='utf-8').strip()
+    assert version
+    server_version = __import__('app.server', fromlist=['APP_VERSION']).APP_VERSION
+    assert server_version == version
     iss = (ROOT / 'installer' / 'ecl-agent.iss').read_text(encoding='utf-8')
     m = re.search(r'#define\s+MyAppVersion\s+"([^"]+)"', iss)
     assert m and m.group(1) == version
     wf = (ROOT / '.github' / 'workflows' / 'build.yml').read_text(encoding='utf-8')
-    assert f'ECL-Agent-Setup-{version}.exe' in wf
+    assert 'steps.ver.outputs.version' in wf and 'scripts/sync_version.py' in wf
+    assert '3.4.0' not in wf or 'VERSION' in wf  # workflow 不再写死版本资产名
     readme = (ROOT / 'README.md').read_text(encoding='utf-8')
     assert f'ECL-Agent-Setup-{version}.exe' in readme
+    # 同步脚本：修改 VERSION 后能把 .iss 版本同步过去（在临时副本上验证）
+    tmp_repo = tmp_path / 'repo'
+    (tmp_repo / 'installer').mkdir(parents=True)
+    (tmp_repo / 'VERSION').write_text('9.9.9\n', encoding='utf-8')
+    (tmp_repo / 'installer' / 'ecl-agent.iss').write_text(iss, encoding='utf-8')
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('sync_version', ROOT / 'scripts' / 'sync_version.py')
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    assert mod.sync_installer(tmp_repo) == '9.9.9'
+    assert '#define MyAppVersion "9.9.9"' in (tmp_repo / 'installer' / 'ecl-agent.iss').read_text(encoding='utf-8')

@@ -17,6 +17,7 @@ import subprocess
 import threading
 import time
 import urllib.request
+import uuid
 from pathlib import Path
 
 _LOCK = threading.RLock()
@@ -92,6 +93,9 @@ def model_import_target(work_dir: Path, filename: str) -> Path:
         raise ValueError('只支持导入 .gguf 模型文件')
     if not _MODEL_NAME_RE.match(raw):
         raise ValueError('模型文件名包含非法字符')
+    stem = raw.rsplit('.', 1)[0].strip().upper()
+    if raw != raw.rstrip(' .') or re.match(r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$', stem):
+        raise ValueError('模型文件名不能是 Windows 保留设备名或以点/空格结尾')
     d = models_dir(work_dir).resolve()
     target = (d / raw).resolve()
     if not target.is_relative_to(d):
@@ -173,11 +177,20 @@ def _save_state_meta(work_dir: Path, data: dict | None):
                 f.unlink()
         else:
             f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
+            tmp = f.with_name(f'.{f.name}.{uuid.uuid4().hex}.tmp')
             try:
-                os.chmod(f, 0o600)
-            except Exception:  # noqa: BLE001
-                pass
+                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
+                try:
+                    os.chmod(tmp, 0o600)
+                except Exception:  # noqa: BLE001
+                    pass
+                os.replace(tmp, f)
+            finally:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except Exception:  # noqa: BLE001
+                    pass
     except Exception:  # noqa: BLE001
         pass
 
@@ -408,7 +421,7 @@ def start_model(work_dir: Path, res_dir: Path, model_name: str, port: int | None
                '--port', str(use_port), '-c', str(ctx_size), '--alias', alias]
         lf = log_file(work_dir)
         lf.parent.mkdir(parents=True, exist_ok=True)
-        log_handle = open(lf, 'ab')
+        log_handle = open(lf, 'wb')
         kwargs = {'stdout': log_handle, 'stderr': subprocess.STDOUT, 'stdin': subprocess.DEVNULL,
                   'cwd': str(Path(base['binary']).parent)}
         if os.name == 'nt':
@@ -427,21 +440,33 @@ def start_model(work_dir: Path, res_dir: Path, model_name: str, port: int | None
         _STATE.update({'proc': proc, 'model': model_name, 'port': use_port, 'starting': True,
                        'running': False, 'error': None, 'started_at': time.strftime('%Y-%m-%d %H:%M:%S'),
                        'ctx_size': ctx_size})
-        if settings_loader is not None and settings_saver is not None:
-            prev = prev or {}
-            had_key = bool((prev.get('ai_api_key') or '').strip())
-            # 不把真实 API Key 写入 models/local_llm.json；只保存非敏感恢复信息
-            _save_state_meta(work_dir, {
-                'prev_settings': {'ai_base_url': prev.get('ai_base_url', ''), 'ai_model': prev.get('ai_model', ''),
-                                  'had_key': had_key},
-                'port': use_port, 'model': model_name, 'base_url': f'http://127.0.0.1:{use_port}/v1',
-                'pid': proc.pid, 'binary': str(Path(base['binary'])),
-            })
-            new_settings = dict(prev)
-            new_settings.update({'ai_base_url': f'http://127.0.0.1:{use_port}/v1', 'ai_model': alias})
-            if not had_key:
-                new_settings['ai_api_key'] = 'local-llama'
-            settings_saver(new_settings)
+        try:
+            if settings_loader is not None and settings_saver is not None:
+                prev = prev or {}
+                had_key = bool((prev.get('ai_api_key') or '').strip())
+                # 不把真实 API Key 写入 models/local_llm.json；只保存非敏感恢复信息
+                _save_state_meta(work_dir, {
+                    'prev_settings': {'ai_base_url': prev.get('ai_base_url', ''), 'ai_model': prev.get('ai_model', ''),
+                                      'had_key': had_key},
+                    'port': use_port, 'model': model_name, 'base_url': f'http://127.0.0.1:{use_port}/v1',
+                    'pid': proc.pid, 'binary': str(Path(base['binary'])),
+                })
+                new_settings = dict(prev)
+                new_settings.update({'ai_base_url': f'http://127.0.0.1:{use_port}/v1', 'ai_model': alias})
+                if not had_key:
+                    new_settings['ai_api_key'] = 'local-llama'
+                settings_saver(new_settings)
+        except Exception as e:  # noqa: BLE001
+            _terminate_process(proc, timeout=3.0)
+            with _LOCK:
+                _STATE.update({'proc': None, 'model': None, 'port': None, 'starting': False,
+                               'running': False, 'error': None, 'ctx_size': None})
+            try:
+                _restore_if_local(work_dir, settings_loader, settings_saver)
+            except Exception:  # noqa: BLE001
+                pass
+            _save_state_meta(work_dir, None)
+            raise ValueError(f'启动本地模型时保存 AI 配置失败：{e}') from e
         threading.Thread(target=_monitor, args=(work_dir, use_port, proc, settings_loader, settings_saver),
                          daemon=True).start()
         return status(work_dir, res_dir)

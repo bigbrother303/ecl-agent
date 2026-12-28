@@ -290,3 +290,143 @@ def test_stop_local_llm_on_exit_calls_stop(monkeypatch):
     monkeypatch.setattr(srv.ecl_local_llm, 'stop_model', lambda *a, **k: called.setdefault('stop', True))
     srv.stop_local_llm_on_exit()
     assert called.get('stop') is True
+
+
+def test_security_headers_and_download_boundary(api_server):
+    from conftest import http_request
+    base, out = api_server['base'], api_server['out']
+    code, body, headers = http_request(base + '/api/meta')
+    assert code == 200
+    assert headers.get('X-Content-Type-Options') == 'nosniff'
+    assert headers.get('X-Frame-Options') == 'DENY'
+    assert "frame-ancestors 'none'" in headers.get('Content-Security-Policy', '')
+    assert headers.get('Referrer-Policy') == 'no-referrer'
+    # 准备目录/文件：workspace.json、uploads、history、普通交付物
+    (out / 'workspace').mkdir(parents=True, exist_ok=True)
+    (out / 'workspace' / 'workspace.json').write_text('{}', encoding='utf-8')
+    (out / 'uploads').mkdir(parents=True, exist_ok=True)
+    (out / 'uploads' / 'secret.txt').write_text('uploaded', encoding='utf-8')
+    (out / 'history.json').write_text('[]', encoding='utf-8')
+    (out / 'ok.xlsx').write_bytes(b'PK\x03\x04test')
+    for bad in ('workspace/workspace.json', 'uploads/secret.txt', 'history.json'):
+        code, _, _ = http_request(base + '/api/download?name=' + __import__('urllib.parse').parse.quote(bad))
+        assert code == 404, bad
+    code, body, _ = http_request(base + '/api/download?name=ok.xlsx')
+    assert code == 200 and body == b'PK\x03\x04test'
+
+
+def test_local_llm_reserved_name_and_rollback_and_log(tmp_path, monkeypatch):
+    monkeypatch.delenv('ECL_LLAMA_SERVER', raising=False)
+    wd = tmp_path / 'w'
+    for bad in ('CON.gguf', 'nul.gguf', 'COM1.gguf'):
+        with pytest.raises(ValueError):
+            ll.model_import_target(wd, bad)
+    # 启动后配置保存异常：进程被杀掉、状态清理、原配置恢复
+    ll.reset_state()
+    slow = tmp_path / 'slow.py'
+    slow.write_text('#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n', encoding='utf-8')
+    slow.chmod(0o755)
+    monkeypatch.setenv('ECL_LLAMA_SERVER', str(slow))
+    (wd / 'models').mkdir(parents=True, exist_ok=True)
+    (wd / 'models' / 'tiny.gguf').write_bytes(b'GGUF')
+    old_log = tmp_path / 'w' / 'logs' / 'llama-server.log'
+    old_log.parent.mkdir(parents=True, exist_ok=True)
+    old_log.write_text('old stale error\n', encoding='utf-8')
+    settings = {'ai_base_url': 'https://api.deepseek.com/v1', 'ai_api_key': 'secret-key', 'ai_model': 'deepseek-chat'}
+
+    def loader():
+        return dict(settings)
+
+    def bad_saver(s):
+        raise RuntimeError('disk full')
+
+    try:
+        with pytest.raises(ValueError, match='保存 AI 配置失败'):
+            ll.start_model(wd, tmp_path / 'res', 'tiny.gguf', settings_loader=loader, settings_saver=bad_saver, ctx_size=512)
+        assert ll.status(wd, tmp_path / 'res')['running'] is False
+        assert ll._STATE.get('proc') is None
+        assert not (wd / 'models' / 'local_llm.json').exists()
+        assert not old_log.read_text(encoding='utf-8').startswith('old stale error')
+    finally:
+        ll.reset_state()
+
+
+def test_advice_compact_context_is_valid_json():
+    result = {'errors': [], 'results': [], 'meta': {'evidence': [
+        {'code': f'00000{i}', 'name': '公司' * 50, 'year': '2024',
+         'sources': [{'file': '文件' * 200, 'locator': '很长定位' * 100, 'quote': '摘录' * 500}]}
+        for i in range(10)
+    ]}}
+    # 构造超长结果：大量 results_top
+    result['results'] = [
+        {'code': f'00000{i}', 'name': '公司' * 50, 'year': '2024', 'm0_rate': 0.1, 'disclosed_rate': 0.2,
+         'diff_m0_vs_disclosed_pp': -10.0, 'hist_mean_rate': 0.1, 'industry_avg_rate': 0.2,
+         'forward_factor': 1.0, 'forward_significant': False, 'forward_fallback': 'insufficient_years'}
+        for i in range(60)
+    ]
+    captured = {}
+
+    def fake_post(url, api_key, payload, timeout=60, with_json_format=False):
+        captured['payload'] = payload
+        return {'choices': [{'message': {'content': json.dumps({
+            'summary': 's', 'findings': [], 'review_questions': [], 'suggested_actions': [], 'limitations': []})}}]}
+
+    old = advice.si._post_json
+    advice.si._post_json = fake_post
+    try:
+        ad = advice.generate_advice(result, {'ai_base_url': 'http://x/v1', 'ai_api_key': 'k', 'ai_model': 'm'})
+    finally:
+        advice.si._post_json = old
+    assert ad['mode'] == 'ai'
+    user = captured['payload']['messages'][1]['content']
+    raw_json = user.split('如下（JSON）：\n', 1)[1]
+    parsed = json.loads(raw_json)
+    assert 'stats' in parsed and 'results_top' in parsed and len(raw_json) <= advice.MAX_CONTEXT_CHARS
+
+
+def test_csv_sniffer_semicolon_with_thousands_commas(tmp_path):
+    from core import smart_ingest as si
+    p = tmp_path / 'semi.csv'
+    p.write_text('股票代码;公司名称;年份;应收账款合计;1年以内;1-2年;2-3年;3-4年;4-5年;5年以上;公司自披露综合计提率\n'
+                 '000157;中联重科;2024;28,874,158.02;16,876,251.98;3,786,900.30;1,220,828.09;1,547,338.94;444,755.29;4,998,083.42;15.12%\n'
+                 '002685;华东重机;2023;76,696.60;45,950.69;1,370.74;10,327.00;1,356.98;10,752.81;6,938.37;28.694%\n',
+                 encoding='utf-8')
+    res = si.ingest_file(p)
+    df = res['df']
+    assert len(df) == 2
+    assert abs(float(df.iloc[0]['ar_total']) - 28874158.02) < 0.01
+    assert abs(float(df.iloc[1]['ar_total']) - 76696.60) < 0.01
+
+
+def test_chat_builds_real_multimodal_payload(tmp_path, monkeypatch):
+    p = tmp_path / 'a.txt'
+    p.write_text('测试公司 300103 2024 应收账款合计 1000 元', encoding='utf-8')
+    captured = {}
+
+    def fake_post(url, api_key, payload, timeout=60, with_json_format=False):
+        captured['url'] = url
+        captured['api_key'] = api_key
+        captured['payload'] = payload
+        return {'choices': [{'message': {'content': json.dumps({'records': [], 'unresolved': [], 'summary': 'ok'})}}]}
+
+    monkeypatch.setattr(ws.si, '_post_json', fake_post)
+    obj = ws._chat({'ai_base_url': 'http://127.0.0.1:8081/v1', 'ai_api_key': 'k', 'ai_model': 'vision-model'},
+                   [{'filename': 'a.txt', 'kind': 'text', 'text': '测试'}],
+                   images=[{'filename': 'a.png', 'label': 'a.png', 'mime': 'image/png',
+                            'b64': __import__('base64').b64encode(TINY_PNG).decode('ascii')}])
+    assert '_omitted_files' not in obj
+    content = captured['payload']['messages'][1]['content']
+    assert isinstance(content, list)
+    assert content[0]['type'] == 'text' and 'a.png' in content[0]['text']
+    img = content[1]
+    assert img['type'] == 'image_url'
+    assert img['image_url']['url'].startswith('data:image/png;base64,')
+    assert captured['payload']['model'] == 'vision-model'
+    assert captured['api_key'] == 'k'
+
+
+def test_test_ai_non_object_json_returns_readable_error(monkeypatch):
+    from core import smart_ingest as si
+    monkeypatch.setattr(si, '_post_json', lambda *a, **k: ['not', 'dict'])
+    ok, msg = si.test_ai({'ai_base_url': 'http://mock/v1', 'ai_api_key': 'k', 'ai_model': 'm'})
+    assert ok is False and 'JSON 对象' in msg

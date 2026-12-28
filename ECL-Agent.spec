@@ -12,6 +12,7 @@ DATAS = [
     (str(ROOT / 'data' / 'workspace_samples'), 'data/workspace_samples'),
     (str(ROOT / 'licenses'), 'licenses'),
     (str(ROOT / 'THIRD_PARTY_NOTICES.md'), '.'),
+    (str(ROOT / 'VERSION'), '.'),
 ] + [(str(ROOT / 'data' / f), 'data') for f in DATA_FILES]
 if sys.platform == 'win32' and (ROOT / 'llama').is_dir():
     DATAS.append((str(ROOT / 'llama'), 'llama'))
