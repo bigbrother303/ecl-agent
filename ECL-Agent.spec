@@ -16,6 +16,8 @@ DATAS = [
 ] + [(str(ROOT / 'data' / f), 'data') for f in DATA_FILES]
 if sys.platform == 'win32' and (ROOT / 'llama').is_dir():
     DATAS.append((str(ROOT / 'llama'), 'llama'))
+if sys.platform == 'win32' and (ROOT / 'poppler').is_dir():
+    DATAS.append((str(ROOT / 'poppler'), 'poppler'))
 HIDDEN = [
     'server',
     'core',

@@ -185,7 +185,7 @@ def test_forward_factor_allows_significant_synthetic_ols():
     ff = pipeline._forward_factor(labels, macro, 2035)
     assert ff['reg_done'] is True
     assert ff['significant'] is True
-    assert ff['n_years'] == 14
+    assert ff['n_years'] == 13
     assert 0.5 <= ff['forward_factor'] <= 2.0
     assert ff['forward_factor'] != 1.0
 

@@ -339,33 +339,61 @@ def _t_critical_95(df: int) -> float:
     return 1.980
 
 
-def _forward_factor(labels: pd.DataFrame, macro: pd.DataFrame, T: int) -> dict:
-    """OLS 前瞻因子：训练对 (Z_s, w_{s+1}) 且 s+1 ≤ T。
+def _aligned_year_totals(labels: pd.DataFrame, year: str) -> tuple[dict[str, float], dict[str, float]]:
+    """返回某年按公司代码聚合的应收总额与核销额（仅保留有效数值）。"""
+    ar_by: dict[str, float] = {}
+    wo_by: dict[str, float] = {}
+    sub = labels[labels['year'].astype(str) == str(year)]
+    for _, r in sub.iterrows():
+        code = str(r.get('code') or '').strip()
+        if not code:
+            continue
+        ar = r.get('ar_total')
+        wo = r.get('actual_writeoff')
+        try:
+            if pd.notna(ar) and float(ar) > 0:
+                ar_by[code] = ar_by.get(code, 0.0) + float(ar)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if pd.notna(wo):
+                wo_by[code] = wo_by.get(code, 0.0) + float(wo)
+        except Exception:  # noqa: BLE001
+            pass
+    return ar_by, wo_by
 
-    样本年度对不足 3 个，或斜率 |t| 未超过双侧 5% 临界值（df=n-2）时，
-    前瞻因子回退 1.0；此时仍保留 beta/t/r2/n_years 供诊断展示。
+
+def _forward_factor(labels: pd.DataFrame, macro: pd.DataFrame, T: int) -> dict:
+    """OLS 前瞻因子（严格先验训练对）。
+
+    - 只用已实现年度对 (Z_s, w_{s+1})，且 s+1 <= T-1（不把评估年度 T 的核销标签放入训练）；
+    - 分子/分母按公司代码取交集后聚合，避免新上市公司只进入分子或分母样本不一致；
+    - 有效年度对不足 3 个、缺当期宏观或斜率 |t| 未超过双侧 5% 临界值时回退 1.0；
+      仍保留 beta/t/r2/n_years 供诊断展示。
     """
     zs, ys = [], []
-    for s in range(2021, T):
-        if s + 1 > T:
-            continue
+    for s in range(2021, T - 1):
         Z = _macro_Z(macro, str(s))
         if Z is None:
             continue
-        sub_cur = labels[labels['year'].astype(str) == str(s)]
-        sub_next = labels[labels['year'].astype(str) == str(s + 1)]
-        if not len(sub_cur) or not len(sub_next):
+        ar_by, _ = _aligned_year_totals(labels, str(s))
+        _, wo_by = _aligned_year_totals(labels, str(s + 1))
+        common = set(ar_by) & set(wo_by)
+        if not common:
             continue
-        wn = sub_next['actual_writeoff'].sum()
-        ar = sub_cur['ar_total'].sum()
+        ar = sum(ar_by[c] for c in common)
+        wn = sum(wo_by[c] for c in common)
         if ar > 0 and pd.notna(wn):
             zs.append(Z)
             ys.append(float(wn) / float(ar))
     past = []
     for s in range(2021, T + 1):
-        sub = labels[labels['year'].astype(str) == str(s)]
-        if len(sub) and sub['ar_total'].sum() > 0:
-            past.append(sub['actual_writeoff'].sum() / sub['ar_total'].sum())
+        ar_by, wo_by = _aligned_year_totals(labels, str(s))
+        common = set(ar_by) & set(wo_by)
+        ar = sum(ar_by[c] for c in common)
+        wn = sum(wo_by[c] for c in common)
+        if ar > 0 and common:
+            past.append(wn / ar)
     ybar = sum(past) / len(past) if past else 1.0
     def _fallback(reason: str, **extra):
         out = {'beta': None, 't': None, 'r2': None, 'n_years': len(ys),

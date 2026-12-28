@@ -101,22 +101,28 @@ def _shrunk_predictions(rows: pd.DataFrame, hist: pd.DataFrame) -> dict[tuple[st
 def _huber_forward_factor(labels: pd.DataFrame, macro: pd.DataFrame, T: int) -> dict:
     """稳健回归（Huber IRLS, delta=1.345）估计的前瞻因子（实验对照，不设显著性门槛）。"""
     zs, ys = [], []
-    for s in range(2021, T):
-        if s + 1 > T:
-            continue
+    for s in range(2021, T - 1):
         Z = pipeline._macro_Z(macro, str(s))
         if Z is None:
             continue
-        wn = labels[labels['year'].astype(str) == str(s + 1)]['actual_writeoff'].sum()
-        ar = labels[labels['year'].astype(str) == str(s)]['ar_total'].sum()
-        if ar > 0:
+        ar_by, _ = pipeline._aligned_year_totals(labels, str(s))
+        _, wo_by = pipeline._aligned_year_totals(labels, str(s + 1))
+        common = set(ar_by) & set(wo_by)
+        if not common:
+            continue
+        ar = sum(ar_by[c] for c in common)
+        wn = sum(wo_by[c] for c in common)
+        if ar > 0 and pd.notna(wn):
             zs.append(Z)
             ys.append(float(wn) / float(ar))
     past = []
     for s in range(2021, T + 1):
-        sub = labels[labels['year'].astype(str) == str(s)]
-        if len(sub) and sub['ar_total'].sum() > 0:
-            past.append(sub['actual_writeoff'].sum() / sub['ar_total'].sum())
+        ar_by, wo_by = pipeline._aligned_year_totals(labels, str(s))
+        common = set(ar_by) & set(wo_by)
+        ar = sum(ar_by[c] for c in common)
+        wn = sum(wo_by[c] for c in common)
+        if ar > 0 and common:
+            past.append(wn / ar)
     ybar = sum(past) / len(past) if past else 1.0
     Z_T = pipeline._macro_Z(macro, str(T))
     if len(ys) < 3 or Z_T is None:
@@ -324,7 +330,7 @@ def run_backtest(base: Path = pipeline.BASE, start_year: int = DEFAULT_START,
         'methodology': [
             '样本来自 data/历史账龄库.csv 的 35 家公司数字年份行（2022–2025），滚动使用 <=T 的历史数据计算迁徙率与前瞻因子。',
             '对照值来自 data/判分参考_公司披露值.csv（公开年报自披露综合计提率）；MAE 单位为百分点(pp)。',
-            '前瞻因子已启用显著性门槛：年度样本<3、缺少当期宏观数据或斜率 |t| 未超过双侧 5% 临界值时回退 1.0（M1=M0）。',
+            '前瞻因子已启用显著性门槛：仅用先验训练对（s+1 ≤ T-1，排除评估年度 T 核销标签）并按公司代码对齐分子分母；有效年度对<3、缺少当期宏观数据或斜率 |t| 未超过双侧 5% 临界值时回退 1.0（M1=M0）。',
             '行业均值基准 MAE = |同年行业披露均值 - 公司披露率|，作为“用行业均值预测”的朴素基线；M0 vs 行业均值列为 |M0 - 行业均值|，含义不同。',
             '历史均值/历史核销率为当年实际核销/应收（流量口径），与公司披露综合计提率（存量口径）不可直接相减，故不输出历史均值基准 MAE 或“优于历史基准”结论，仅保留原始参考字段。',
             '这是当前代码口径的可复现实测结果；未随仓库附脚本的旧研究数字不引用、不混用。',

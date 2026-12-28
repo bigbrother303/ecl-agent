@@ -1,23 +1,23 @@
 {
-  "note": "golden for current implementation (significance gate: insignificant OLS forward factor falls back to 1.0); M0/other fields match legacy",
-  "template": {
-    "n_input": 4,
-    "n_valid": 4,
-    "n_results": 4,
-    "n_errors": 0,
-    "results_sha256": "4e7c1ede66d9576dac191b837584c2ea38a3af9c2f359ac4e998f57d2b61424b",
-    "errors_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-    "legacy_m0_results_sha256": "99a0507a87b5c6a00aa8df3b6d17e80ccc066c856f1f660448acd4a9f26b66f6",
-    "legacy_m0_equal": true
-  },
-  "history_numeric": {
-    "n_input": 163,
-    "n_valid": 151,
-    "n_results": 151,
-    "n_errors": 12,
-    "results_sha256": "85581276377a1ba918e23cbadf10ea5711e25a03d0fda2d45c94c72abc364d7f",
-    "errors_sha256": "2db020c00629b71668f40908488de953d1ac19acb6404528ebdf7a925752a535",
-    "legacy_m0_results_sha256": "fc345c454576456173250d89cdf64c3f048ab3f5a3a998e4952933650aa077aa",
-    "legacy_m0_equal": true
-  }
+ "note": "golden for current implementation (significance gate: insignificant OLS forward factor falls back to 1.0); M0/other fields match legacy",
+ "template": {
+  "n_input": 4,
+  "n_valid": 4,
+  "n_results": 4,
+  "n_errors": 0,
+  "results_sha256": "4daf1396ddfefa55b89ac24a584f0966316c73c47b5cc28e646b95dd4de36d81",
+  "errors_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+  "legacy_m0_results_sha256": "99a0507a87b5c6a00aa8df3b6d17e80ccc066c856f1f660448acd4a9f26b66f6",
+  "legacy_m0_equal": true
+ },
+ "history_numeric": {
+  "n_input": 163,
+  "n_valid": 151,
+  "n_results": 151,
+  "n_errors": 12,
+  "results_sha256": "c5c8ac6aaf5991513d92f83aca3a454d0c4d8198d3d5f4946528b6fb2d6f0e09",
+  "errors_sha256": "2db020c00629b71668f40908488de953d1ac19acb6404528ebdf7a925752a535",
+  "legacy_m0_results_sha256": "fc345c454576456173250d89cdf64c3f048ab3f5a3a998e4952933650aa077aa",
+  "legacy_m0_equal": true
+ }
 }

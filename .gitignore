@@ -27,6 +27,7 @@ Thumbs.db
 
 # 运行时下载/导入的大文件（构建时由 scripts/fetch_llama_cpp.py 拉取）
 llama/
+poppler/
 vendor/
 models/
 *.gguf

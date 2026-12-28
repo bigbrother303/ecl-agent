@@ -54,6 +54,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python scripts/fetch_llama_cpp.py --out llama
+      - name: Fetch bundled Poppler (Windows PDF tools)
+        shell: bash
+        run: python scripts/fetch_poppler.py --out poppler
       - name: Build onedir exe
         shell: bash
         run: pyinstaller --noconfirm --clean ECL-Agent.spec
@@ -89,6 +92,11 @@ jobs:
           $llama = "dist\ECL计量Agent\_internal\llama\llama-server.exe"
           if (-not (Test-Path $llama)) { throw "bundled llama-server.exe missing" }
           & $llama --version | Out-Host
+          $pdftotext = "dist\ECL计量Agent\_internal\poppler\pdftotext.exe"
+          $pdftoppm = "dist\ECL计量Agent\_internal\poppler\pdftoppm.exe"
+          if (-not (Test-Path $pdftotext)) { throw "bundled pdftotext.exe missing" }
+          if (-not (Test-Path $pdftoppm)) { throw "bundled pdftoppm.exe missing" }
+          & $pdftotext -v 2>&1 | Out-Host
           $p = Start-Process -FilePath "dist\ECL计量Agent\ECL计量Agent.exe" -ArgumentList "--port","8799","--no-browser" -PassThru
           Start-Sleep -Seconds 6
           $meta = Invoke-RestMethod -Uri "http://127.0.0.1:8799/api/meta" -TimeoutSec 5

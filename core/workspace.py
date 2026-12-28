@@ -12,9 +12,11 @@ import base64
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import uuid
 from datetime import datetime
@@ -73,10 +75,40 @@ def _table_payload(path: Path) -> dict:
     return {'kind': 'table', 'sheets': out_sheets, 'total_rows': total_rows}
 
 
+def _pdf_tool(name: str) -> str | None:
+    """查找 pdftotext/pdftoppm：优先环境变量、内置 poppler 目录，再回退系统 PATH。"""
+    exe = name + ('.exe' if os.name == 'nt' else '')
+    dirs = []
+    env_dir = os.environ.get('ECL_POPPLER_DIR', '').strip()
+    if env_dir:
+        dirs.append(Path(env_dir))
+    if getattr(sys, 'frozen', False):
+        meipass = getattr(sys, '_MEIPASS', None)
+        if meipass:
+            dirs.append(Path(meipass) / 'poppler')
+            dirs.append(Path(meipass) / 'poppler' / 'Library' / 'bin')
+        exe_dir = Path(sys.executable).resolve().parent
+        dirs.extend([exe_dir / 'poppler', exe_dir / '_internal' / 'poppler',
+                     exe_dir / 'poppler' / 'Library' / 'bin'])
+    root = Path(__file__).resolve().parent.parent
+    dirs.extend([root / 'poppler', root / 'poppler' / 'Library' / 'bin'])
+    for d in dirs:
+        for fname in (exe, name):
+            p = d / fname
+            if p.is_file():
+                return str(p)
+    found = shutil.which(name)
+    if found:
+        return found
+    if os.name == 'nt':
+        return shutil.which(exe)
+    return None
+
+
 def _pdf_payload(path: Path) -> dict:
-    exe = shutil.which('pdftotext')
+    exe = _pdf_tool('pdftotext')
     if not exe:
-        raise ValueError('当前环境没有 pdftotext，暂不能直接解析 PDF；请上传 .txt/.md/.csv/.xlsx 片段')
+        raise ValueError('当前环境没有 pdftotext（需安装 Poppler 或使用内置 Poppler 的 Windows 包），暂不能直接解析 PDF；请上传 .txt/.md/.csv/.xlsx 片段')
     proc = subprocess.run([exe, '-layout', str(path), '-'], capture_output=True, timeout=40)
     if proc.returncode != 0:
         raise ValueError('PDF 文本提取失败：' + proc.stderr.decode('utf-8', 'replace')[:200])
@@ -219,9 +251,9 @@ def _prepare_image(raw: bytes, suffix: str) -> tuple[bytes, str]:
 
 def _render_pdf_images(path: Path, max_pages: int = MAX_PDF_VISION_PAGES) -> list[tuple[int, bytes]]:
     """用 pdftoppm 把 PDF 前若干页渲染成 PNG（仅用于扫描件/无文本层 PDF 的视觉通道）。"""
-    exe = shutil.which('pdftoppm')
+    exe = _pdf_tool('pdftoppm')
     if not exe:
-        raise ValueError('当前环境没有 pdftoppm，无法渲染扫描 PDF；请上传图片或文本片段')
+        raise ValueError('当前环境没有 pdftoppm（需安装 Poppler 或使用内置 Poppler 的 Windows 包），无法渲染扫描 PDF；请上传图片或文本片段')
     pages = []
     with tempfile.TemporaryDirectory(prefix='ecl_pdfimg_') as td:
         prefix = str(Path(td) / 'page')
@@ -482,6 +514,33 @@ def _quote_supported(quote: str, doc_text: str) -> bool:
     return False
 
 
+def _source_entity_ok(rec: dict, src: dict, corpus: str) -> bool:
+    """粗校验：来源文件文本/定位/摘录中应出现记录的公司代码或名称，以及年份。"""
+    hay = _norm_for_match(' '.join(str(x or '') for x in (
+        corpus, src.get('file'), src.get('locator'), src.get('quote'))))
+    code = _norm_for_match(rec.get('code') or '')
+    name = _norm_for_match(rec.get('name') or '')
+    if code and name:
+        entity_ok = code in hay or name in hay
+    elif code:
+        entity_ok = code in hay
+    elif name:
+        entity_ok = name in hay
+    else:
+        entity_ok = False
+    if not entity_ok:
+        return False
+    year = str(rec.get('year') or '').strip()
+    if year:
+        m = re.search(r'\d{4}(?:H[12])?', year, re.I)
+        if m:
+            ypat = _norm_for_match(m.group(0))
+            y4 = ypat[:4]
+            if ypat not in hay and y4 not in hay:
+                return False
+    return True
+
+
 def normalize_candidate(raw: dict, doc_names: set[str], doc_texts: dict[str, str | None] | None = None) -> dict:
     normalized = bool(raw.get('_already_normalized'))
     raw_unit_text = str(raw.get('unit') or '').strip()
@@ -582,8 +641,13 @@ def normalize_candidate(raw: dict, doc_names: set[str], doc_texts: dict[str, str
                     if src.get('missing'):
                         continue
                     corpus = doc_texts.get(src.get('file'))
-                    if corpus is not None and not _quote_supported(src['quote'], corpus):
+                    if corpus is None:
+                        continue
+                    if not _quote_supported(src['quote'], corpus):
                         issues.append(f'证据摘录未能与来源文档直接匹配（{src.get("file")}），请人工核对')
+                        break
+                    if not _source_entity_ok(rec, src, corpus):
+                        issues.append(f'来源文件未出现该公司/年份（{src.get("file")}），请核对是否错配来源')
                         break
     try:
         conf = float(raw.get('confidence'))

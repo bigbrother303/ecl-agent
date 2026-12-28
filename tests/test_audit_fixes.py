@@ -430,3 +430,84 @@ def test_test_ai_non_object_json_returns_readable_error(monkeypatch):
     monkeypatch.setattr(si, '_post_json', lambda *a, **k: ['not', 'dict'])
     ok, msg = si.test_ai({'ai_base_url': 'http://mock/v1', 'ai_api_key': 'k', 'ai_model': 'm'})
     assert ok is False and 'JSON 对象' in msg
+
+
+def test_forward_factor_prior_pairs_and_company_alignment():
+    macro = pd.DataFrame([
+        {'period': str(y), '挖掘机销量同比_pct': (y - 2020) * 2.5, 'pmi_期末月': 49.0 + (y - 2020) * 0.8}
+        for y in range(2021, 2026)
+    ])
+    def make_labels(extra_2024=0.0, extra_2025=0.0, extra_c_2024=0.0):
+        rows = []
+        for code, ar, base_wo in (('A', 1000.0, 10.0), ('B', 2000.0, 30.0)):
+            for y in range(2021, 2026):
+                wo = base_wo + (y - 2021) * 0.5 + (extra_2024 if y == 2024 else 0.0) + (extra_2025 if y == 2025 else 0.0)
+                rows.append({'code': code, 'year': str(y), 'ar_total': ar, 'actual_writeoff': wo})
+        # C 只有 2024 年核销，没有 2023 年应收：必须不能进入 2023->2024 训练对
+        rows.append({'code': 'C', 'year': '2024', 'ar_total': 9999.0, 'actual_writeoff': 5000.0 + extra_c_2024})
+        return pd.DataFrame(rows)
+    r1 = pipeline._forward_factor(make_labels(), macro, 2025)
+    r2 = pipeline._forward_factor(make_labels(extra_2024=0.0, extra_2025=12345.0), macro, 2025)
+    r3 = pipeline._forward_factor(make_labels(extra_c_2024=7777.0), macro, 2025)
+    assert r1['n_years'] == 3
+    # 评估年度 2025 的核销标签不得进入训练
+    assert (r1.get('beta'), r1.get('t'), r1.get('n_years')) == (r2.get('beta'), r2.get('t'), r2.get('n_years'))
+    # 新公司 C 只有 2024 核销、无 2023 应收，不得影响 2023->2024 训练对
+    assert r1.get('beta') == r3.get('beta') and r1.get('n_years') == r3.get('n_years')
+
+
+def test_source_entity_mismatch_is_flagged(tmp_path):
+    a = tmp_path / '甲.txt'
+    b = tmp_path / '乙.txt'
+    a.write_text('甲公司 000001 2024 应收账款合计 1000 元；1年以内 600；1-2年 200；2-3年 100；3-4年 50；4-5年 30；5年以上 20',
+                 encoding='utf-8')
+    b.write_text('乙公司 000002 2024 应收账款合计 2000 元；1年以内 1200；1-2年 400；2-3年 200；3-4年 100；4-5年 60；5年以上 40',
+                 encoding='utf-8')
+    texts = {'甲.txt': a.read_text(encoding='utf-8'), '乙.txt': b.read_text(encoding='utf-8')}
+    raw = _row(code='000001', name='甲公司', unit='元', source_file='乙.txt',
+               source_locator='全文', evidence_quote='乙公司 000002 2024 应收账款合计 2000 元', confidence=0.9)
+    rec = ws.normalize_candidate(raw, {'甲.txt', '乙.txt'}, texts)
+    assert rec['status'] == 'needs_review'
+    assert any('未出现该公司' in i for i in rec['issues'])
+    raw['source_file'] = '甲.txt'
+    raw['evidence_quote'] = '甲公司 000001 2024 应收账款合计 1000 元'
+    rec2 = ws.normalize_candidate(raw, {'甲.txt', '乙.txt'}, texts)
+    assert rec2['status'] == 'ready', rec2['issues']
+
+
+def test_poppler_fetch_extract_and_tool_lookup(tmp_path, monkeypatch):
+    import zipfile
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('fetch_poppler', ROOT / 'scripts' / 'fetch_poppler.py')
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    z = tmp_path / 'p.zip'
+    with zipfile.ZipFile(z, 'w') as zf:
+        zf.writestr('poppler-24.08.0/Library/bin/pdftotext.exe', b'bin1')
+        zf.writestr('poppler-24.08.0/Library/bin/pdftoppm.exe', b'bin2')
+        zf.writestr('poppler-24.08.0/Library/bin/foo.dll', b'dll')
+        zf.writestr('poppler-24.08.0/Library/bin/ignore.exe', b'no')
+        zf.writestr('poppler-24.08.0/share/poppler/COPYING', b'GPL')
+    out = tmp_path / 'poppler'
+    meta = mod.extract_poppler(z, out)
+    assert meta['tag'] == mod.POPPLER_TAG
+    assert (out / 'pdftotext.exe').read_bytes() == b'bin1'
+    assert (out / 'pdftoppm.exe').read_bytes() == b'bin2'
+    assert (out / 'foo.dll').is_file() and (out / 'COPYING').is_file()
+    assert not (out / 'ignore.exe').exists()
+    # 运行时优先使用 ECL_POPPLER_DIR
+    for name in ('pdftotext', 'pdftoppm'):
+        p = out / name
+        p.write_text('#!/bin/sh\n'); p.chmod(0o755)
+    monkeypatch.setenv('ECL_POPPLER_DIR', str(out))
+    assert ws._pdf_tool('pdftotext') == str(out / 'pdftotext')
+
+
+def test_poppler_and_pillow_licenses_present():
+    for rel in ('licenses/poppler-COPYING', 'licenses/poppler-COPYING.gpl2', 'licenses/Pillow-LICENSE'):
+        p = ROOT / rel
+        assert p.is_file() and p.stat().st_size > 100, rel
+    notices = (ROOT / 'THIRD_PARTY_NOTICES.md').read_text(encoding='utf-8')
+    assert 'Poppler' in notices and 'Pillow' in notices
+    assert 'Pillow' in (ROOT / 'THIRD_PARTY_NOTICES.md').read_text(encoding='utf-8')
+    wf = (ROOT / '.github' / 'workflows' / 'build.yml').read_text(encoding='utf-8')
+    assert 'fetch_poppler.py' in wf and 'pdftotext.exe' in wf
