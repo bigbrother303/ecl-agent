@@ -21,12 +21,12 @@
 
 ## 快速开始
 
-### 方式一：Windows 绿色版（推荐）
+### 方式一：Windows（推荐）
 
-1. 直接到 [Releases](https://github.com/bigbrother303/ecl-agent/releases) 下载 **`ECL-Agent-windows-x64.zip`**；
-   或在仓库 **Actions** 页面进入最近一次成功的 `test-and-build-windows` 运行，下载 artifact `ECL计量Agent-windows-x64`（artifact 外层会再包一层 zip，解压后取里面的 `ECL-Agent-windows-x64.zip`）。
-2. 解压 **`ECL-Agent-windows-x64.zip`** 得到 `ECL计量Agent/` 文件夹（先解外层 zip，若是 Release 资源本身就是成品 zip），双击文件夹里的 **`ECL计量Agent.exe`**（首次启动会打开浏览器页面 `http://127.0.0.1:8765`）。
-3. 将 Excel/CSV 文件拖入页面，或点击「载入示例数据」。
+- **安装版（推荐）**：到 [Releases](https://github.com/bigbrother303/ecl-agent/releases) 下载并双击 **`ECL-Agent-Setup-2.0.3.exe`**，按向导安装（无需管理员权限）；完成后自动创建桌面与开始菜单快捷方式，并启动 `ECL计量Agent.exe`。
+- **绿色版**：下载 **`ECL-Agent-windows-x64.zip`**，解压后双击 `ECL计量Agent.exe` 即可（免安装，便于放到 U 盘或共享目录）。
+1. 启动后会打开本地页面 `http://127.0.0.1:8765`。
+2. 将 Excel/CSV 文件拖入页面，或点击「载入示例数据」。
 
 > 未签名 exe 首次运行时可能出现 SmartScreen 或安全软件提示，选择「仍要运行」即可。
 
@@ -137,7 +137,7 @@ pytest -q     # 53 passed
 
 ## 构建绿色版（Windows / Linux）
 
-GitHub Actions 在每次 push / PR 时自动跑测试；测试通过后分别由 `windows-latest` 和 `ubuntu-latest` 构建 onedir，并上传 artifact；推送 `v*` tag 时自动把两个平台的包发布到同一个 GitHub Release。
+GitHub Actions 在每次 push / PR 时自动跑测试；测试通过后分别由 `windows-latest`（PyInstaller onedir + Inno Setup 安装包）和 `ubuntu-latest`（PyInstaller onedir + tar.gz）构建，并上传 artifact；推送 `v*` tag 时自动把 Windows 绿色 zip、Windows 安装包和 Linux 包发布到同一个 GitHub Release。
 
 本地 Windows 构建：
 
@@ -146,6 +146,7 @@ pip install -r requirements.txt pyinstaller
 pyinstaller --noconfirm --clean ECL-Agent.spec
 python scripts/package.py
 # 产物：dist\ECL-Agent-windows-x64.zip
+# 安装包（需 Inno Setup 6）：ISCC.exe installer\ecl-agent.iss → dist\ECL-Agent-Setup-2.0.3.exe
 ```
 
 本地 Linux 构建：

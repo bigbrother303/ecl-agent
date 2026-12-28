@@ -1,8 +1,10 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller onedir 配置：Windows 绿色版（ECL计量Agent.exe + _internal）。"""
+import sys
 from pathlib import Path
 
 ROOT = Path(SPECPATH)
+ICON = str(ROOT / 'assets' / 'icon.ico') if sys.platform == 'win32' else None
 DATAS = [
     (str(ROOT / 'web'), 'web'),
     (str(ROOT / 'data'), 'data'),
@@ -39,6 +41,7 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name='ECL计量Agent',
+    icon=ICON,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
