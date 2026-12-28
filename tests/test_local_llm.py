@@ -94,7 +94,10 @@ def test_fake_llama_start_status_stop_restores_settings(tmp_path, monkeypatch):
         assert st['base_url'].startswith('http://127.0.0.1:')
         assert settings['ai_base_url'] == st['base_url']
         assert settings['ai_model'] == 'tiny'
-        assert settings['ai_api_key'] == 'local-llama'
+        assert settings['ai_api_key'] == 'real-key'
+        meta = (wd / 'models' / 'local_llm.json').read_text(encoding='utf-8')
+        assert 'real-key' not in meta
+        assert (wd / 'models' / 'local_llm.json').stat().st_mode & 0o777 == 0o600
         # 重复启动应被拒绝
         with pytest.raises(ValueError):
             ll.start_model(wd, res, 'tiny.gguf', settings_loader=loader, settings_saver=saver)
@@ -110,7 +113,7 @@ def test_fake_llama_start_status_stop_restores_settings(tmp_path, monkeypatch):
 
 def test_local_llm_api_import_list_and_start_error(api_server, tmp_path, monkeypatch):
     base = api_server['base']
-    monkeypatch.delenv('ECL_LLAMA_SERVER', raising=False)
+    monkeypatch.setenv('ECL_LLAMA_SERVER', str(tmp_path / 'no_such_llama.exe'))
     code, st = http_json(base + '/api/local-llm')
     assert st['ok'] is True and st['models'] == [] and st['available'] is False
     # 导入 GGUF（raw body）
@@ -138,3 +141,21 @@ def test_local_llm_api_import_list_and_start_error(api_server, tmp_path, monkeyp
     assert j['ok'] is True and j['model'] == 'evil.gguf'
     assert (api_server['work'] / 'models' / 'evil.gguf').is_file()
     assert not (api_server['work'].parent / 'evil.gguf').exists()
+
+
+def test_recover_stale_settings_restores_after_crash(tmp_path, monkeypatch):
+    """模拟异常退出：遗留 local_llm.json 且配置仍指向本地地址时，recover_stale 恢复原配置。"""
+    wd = tmp_path / 'work'
+    res = tmp_path / 'res'
+    (wd / 'models').mkdir(parents=True, exist_ok=True)
+    meta = {
+        'prev_settings': {'ai_base_url': 'https://api.deepseek.com/v1', 'ai_model': 'deepseek-chat', 'had_key': True},
+        'port': 8082, 'model': 'tiny.gguf', 'base_url': 'http://127.0.0.1:8082/v1',
+    }
+    (wd / 'models' / 'local_llm.json').write_text(json.dumps(meta), encoding='utf-8')
+    settings = {'ai_base_url': 'http://127.0.0.1:8082/v1', 'ai_model': 'tiny', 'ai_api_key': 'real-key'}
+    ll.recover_stale(wd, settings_loader=lambda: dict(settings), settings_saver=lambda s: settings.update(s))
+    assert settings['ai_base_url'] == 'https://api.deepseek.com/v1'
+    assert settings['ai_model'] == 'deepseek-chat'
+    assert settings['ai_api_key'] == 'real-key'
+    assert not (wd / 'models' / 'local_llm.json').exists()

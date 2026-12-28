@@ -28,7 +28,8 @@ def _fmt_row(r: dict) -> dict:
         '历史均值与披露差(pp)': round(r['diff_histmean_vs_disclosed_pp'], 2) if r['diff_histmean_vs_disclosed_pp'] is not None else None,
         '行业平均(%)': pct(r['industry_avg_rate']),
         'M0与行业平均差(pp)': round(r['diff_m0_vs_industry_pp'], 2) if r['diff_m0_vs_industry_pp'] is not None else None,
-        '次年实际核销(千元)': r['actual_writeoff'],
+        '当年实际核销(千元)': r['actual_writeoff'],
+        '披露值来源': ('判分参考' if r.get('disclosed_source') == 'answer_key' else '输入/证据提供' if r.get('disclosed_source') == 'input' else None),
         '披露出处页码': r['disclosed_page'],
     }
 
@@ -117,10 +118,11 @@ def _write_docx_stdlib(results: list[dict], orders: list[dict], docx_path: Path,
         rows = []
         for r in results:
             diff = r['diff_m0_vs_disclosed_pp']
-            rows.append([r['name'], str(r['year']), pct(r['m0_rate']), pct(r['disclosed_rate']),
+            src = '判分参考' if r.get('disclosed_source') == 'answer_key' else '输入/证据提供' if r.get('disclosed_source') == 'input' else '—'
+            rows.append([r['name'], str(r['year']), pct(r['m0_rate']), pct(r['disclosed_rate']), src,
                          f'{diff:+.2f}' if diff is not None else '—', pct(r['hist_mean_rate'])])
-        body.append(_docx_table(['公司', '年份', '盲算M0', '公司自披露', 'M0−披露(pp)', '历史均值基准'], rows,
-                                widths=[2000, 900, 1200, 1300, 1300, 1300]))
+        body.append(_docx_table(['公司', '年份', '盲算M0', '公司自披露', '披露值来源', 'M0−披露(pp)', '历史均值基准'], rows,
+                                widths=[1600, 800, 1100, 1200, 1300, 1200, 1200]))
     else:
         body.append(_docx_para('本次没有有效结果。', size=20))
     body.append(_docx_para('二、复核工单（模拟）', bold=True, size=26, before=160, after=100))
@@ -134,7 +136,7 @@ def _write_docx_stdlib(results: list[dict], orders: list[dict], docx_path: Path,
               '盲算 M1：M0 × OLS 前瞻因子；年度样本不足 3 个、缺当期宏观数据或斜率 |t| 未过双侧 5% 临界值时回退为 1.0。',
               '历史均值基准：公司截至评估年末的历史平均实际核销率。',
               '行业平均基准：同年全样本公司自披露综合计提率的均值（仅判卷阶段使用）。',
-              '综合计提率（存量、全周期）与次年实际核销率（流量、单年）口径不同，不宜直接相减比较。']:
+              '综合计提率（存量、全周期）与当年实际核销（流量、单年）口径不同，不宜直接相减比较。']:
         body.append(_docx_para('• ' + s, size=20, after=60))
     ev_rows = _evidence_flat(evidence)
     if ev_rows:
@@ -227,13 +229,14 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
     if len(df):
         lines.append('## 一、盲算与披露值对比')
         lines.append('')
-        lines.append('| 公司 | 年份 | 盲算M0 | 盲算M1前瞻 | 公司自披露 | M0−披露(pp) | 历史均值基准 | 行业平均 | 次年实际核销(千元) |')
-        lines.append('|---|---|---:|---:|---:|---:|---:|---:|---:|')
+        lines.append('| 公司 | 年份 | 盲算M0 | 盲算M1前瞻 | 公司自披露 | 披露值来源 | M0−披露(pp) | 历史均值基准 | 行业平均 | 当年实际核销(千元) |')
+        lines.append('|---|---|---:|---:|---:|---|---:|---:|---:|---:|')
         for r in results:
             p = lambda v: f'{v*100:.2f}%' if isinstance(v, (int, float)) else '—'
             diff = r.get('diff_m0_vs_disclosed_pp')
             diff_txt = f'{diff:+.2f}' if isinstance(diff, (int, float)) else '—'
-            lines.append(f"| {r['name']} | {r['year']} | {p(r['m0_rate'])} | {p(r['m1_rate'])} | {p(r['disclosed_rate'])} | "
+            src = '判分参考' if r.get('disclosed_source') == 'answer_key' else '输入/证据提供' if r.get('disclosed_source') == 'input' else '—'
+            lines.append(f"| {r['name']} | {r['year']} | {p(r['m0_rate'])} | {p(r['m1_rate'])} | {p(r['disclosed_rate'])} | {src} | "
                          f"{diff_txt} | {p(r['hist_mean_rate'])} | {p(r['industry_avg_rate'])} | "
                          f"{r['actual_writeoff'] if r['actual_writeoff'] is not None else '—'} |")
         lines.append('')
@@ -258,7 +261,7 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
                          f"{e['来源文件']} | {e['定位']} | {q} | "
                          f"{str(e['置信度']) if e['置信度'] is not None else '—'} |")
     lines += ['', '## 口径提醒', '',
-              '1. 综合计提率为存量、全周期口径，次年实际核销为单年流量口径，二者口径不同，不宜直接相减作为优劣判断。',
+              '1. 综合计提率为存量、全周期口径；实际核销为该评估年度同年披露值，是单年流量口径，二者不宜直接相减作为优劣判断。',
               '2. 本流程 Agent A/B 不读取公司披露值；仅 Agent C 判卷阶段读取判分参考数据。',
               '3. 前瞻 OLS 年度样本少于 3 个、缺当期宏观数据，或斜率 |t| 未超过双侧 5% 临界值时，前瞻因子回退为 1.0。']
     md_path.write_text('\n'.join(lines), encoding='utf-8')
@@ -272,18 +275,20 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
         doc.add_paragraph(f'生成时间：{datetime.now():%Y-%m-%d %H:%M:%S}　有效样本：{len(results)} 个公司-期')
         doc.add_heading('一、盲算与披露值对比', level=1)
         if len(df):
-            t = doc.add_table(rows=1, cols=6)
+            t = doc.add_table(rows=1, cols=7)
             t.style = 'Table Grid'
-            hdr = ['公司', '年份', '盲算M0', '公司自披露', 'M0−披露(pp)', '历史均值基准']
+            hdr = ['公司', '年份', '盲算M0', '公司自披露', '披露值来源', 'M0−披露(pp)', '历史均值基准']
             for i, h in enumerate(hdr):
                 t.rows[0].cells[i].text = h
             for r in results:
                 cells = t.add_row().cells
                 p = lambda v: f'{v*100:.2f}%' if isinstance(v, (int, float)) else '—'
+                src = '判分参考' if r.get('disclosed_source') == 'answer_key' else '输入/证据提供' if r.get('disclosed_source') == 'input' else '—'
                 cells[0].text = str(r['name']); cells[1].text = str(r['year'])
                 cells[2].text = p(r['m0_rate']); cells[3].text = p(r['disclosed_rate'])
-                cells[4].text = f"{r['diff_m0_vs_disclosed_pp']:+.2f}" if r['diff_m0_vs_disclosed_pp'] is not None else '—'
-                cells[5].text = p(r['hist_mean_rate'])
+                cells[4].text = src
+                cells[5].text = f"{r['diff_m0_vs_disclosed_pp']:+.2f}" if r['diff_m0_vs_disclosed_pp'] is not None else '—'
+                cells[6].text = p(r['hist_mean_rate'])
         doc.add_heading('二、复核工单（模拟）', level=1)
         if len(orders_df):
             for _, o in orders_df.iterrows():
@@ -295,7 +300,7 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
                   '盲算 M1：M0 × OLS 前瞻因子；年度样本不足 3 个、缺当期宏观数据或斜率 |t| 未过双侧 5% 临界值时回退为 1.0。',
                   '历史均值基准：公司截至评估年末的历史平均实际核销率。',
                   '行业平均基准：同年全样本公司自披露综合计提率的均值（仅判卷阶段使用）。',
-                  '综合计提率（存量、全周期）与次年实际核销率（流量、单年）口径不同，不宜直接相减比较。']:
+                  '综合计提率（存量、全周期）与当年实际核销（流量、单年）口径不同，不宜直接相减比较。']:
             doc.add_paragraph(s, style='List Bullet')
         ev_rows = _evidence_flat(evidence)
         if ev_rows:
@@ -354,7 +359,7 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
         tf = slide.placeholders[1].text_frame
         for s in ['本工具用于辅助复核，不替代公司财务判断；公开数据不含内部逐笔客户信息',
                   '前瞻 OLS 年度样本较少、缺当期宏观或斜率不显著时自动回退为 1.0',
-                  '综合计提率（存量）与次年核销（流量）口径不同，不宜直接相减比较']:
+                  '综合计提率（存量）与当年实际核销（流量）口径不同，不宜直接相减比较']:
             tf.add_paragraph().text = s
         prs.save(pptx_path)
     except Exception:

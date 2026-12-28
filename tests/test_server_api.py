@@ -360,3 +360,13 @@ def test_empty_base_disables_ai_and_key_precedence(api_server):
     code, res2 = http_json(base + '/api/settings', {'ai_base_url': 'http://127.0.0.1:8081/v1', 'clear_ai_api_key': True, 'ai_api_key': 'secret-new', 'ai_model': 'm'})
     assert res2['ok'] is True and res2['settings']['ai_api_key_set'] is True
     assert 'secret-new' in api_server['config'].read_text(encoding='utf-8')
+
+def test_cross_site_navigation_cannot_trigger_extract_stream(api_server):
+    base = api_server['base']
+    # 外部站点 iframe/导航到 SSE 抽取流必须被拒绝（即使 Sec-Fetch-Mode: navigate）
+    code, _, _ = http_request(base + '/api/workspace/extract/stream',
+                              headers={'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'iframe'})
+    assert code == 403
+    # 首页顶层导航允许（外部链接打开本工具页面）
+    code, body, _ = http_request(base + '/', headers={'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document'})
+    assert code == 200 and b'<!doctype html>' in body.lower()

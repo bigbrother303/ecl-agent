@@ -11,7 +11,7 @@
 ## 它能做什么
 
 - **任意表格读入**：`.xlsx / .xlsm / .xls / .csv`，支持多 sheet、前置标题行、多级表头、合并/说明行、`万元/千元/元/百万元/亿元` 单位、`2024` / `2024年` / `2024-12-31` / `2024H1` 等年份写法、百分比/小数计提率。
-- **AI 识表（可选）**：兼容任意 OpenAI 兼容接口（Base URL + API Key + 模型名，内置 DeepSeek / OpenAI / Ollama 预设）。没配置 Key 时使用内置规则；AI 失败也自动回退规则。识表只发送工作表预览行，不发送文件路径/判分配置。
+- **AI 接口（可选）**：兼容任意 OpenAI 兼容接口（Base URL + API Key + 模型名，内置 DeepSeek / OpenAI / Ollama 预设）。没配置 Key 时使用内置规则；AI 失败也自动回退规则。单表识表只发送工作表预览行；证据工作区模式会发送已上传文档的文本/表格预览（详见下文「数据外发范围」）。
 - **可手动修正的字段映射**：左侧 14 个标准字段逐列下拉选择，实时显示列样例；修改后点击「按当前映射重新解析」，预览与有效性检查立即更新，也支持为表头不规范的表格从零建立映射。计提率写法可显式选择自动 / 小数（0.85=85%）/ 百分数（0.85=0.85%）；带 % 的值始终按百分数解析。
 - **三阶段确定性流水线 + 实时画布**：Agent A 校验勾稽 → Agent B 盲算 M0/M1（不使用披露字段）→ Agent C 判卷对比 → 生成交付物。画布节点、连线标签、进度脉冲由真实 SSE 事件驱动；点击任意节点可查看输入、公式、逐家明细与口径。Agent A/B/C 是代码角色而非 LLM 智能体。
 - **交付物**：`outputs/` 下生成 Excel 对比底稿（含复核工单 sheet）、Word 报告、PPT 汇报、Markdown 摘要；差异 > 3pp 自动列复核工单；结果支持网页下载、历史记录回看。
@@ -29,7 +29,7 @@
 
 ### 方式一：Windows（推荐）
 
-- **安装版（推荐）**：到 [Releases](https://github.com/bigbrother303/ecl-agent/releases) 下载并双击 **`ECL-Agent-Setup-3.2.0.exe`**，按向导安装（无需管理员权限）；完成后自动创建桌面与开始菜单快捷方式，并启动 `ECL计量Agent.exe`。
+- **安装版（推荐）**：到 [Releases](https://github.com/bigbrother303/ecl-agent/releases) 下载并双击 **`ECL-Agent-Setup-3.2.1.exe`**，按向导安装（无需管理员权限）；完成后自动创建桌面与开始菜单快捷方式，并启动 `ECL计量Agent.exe`。
 - **绿色版**：下载 **`ECL-Agent-windows-x64.zip`**，解压后双击 `ECL计量Agent.exe` 即可（免安装，便于放到 U 盘或共享目录）。
 1. 启动后会打开本地页面 `http://127.0.0.1:8765`。
 2. 默认进入「证据工作区」：可点击「载入示例工作区」体验表格片段 + 文字标注的 AI 抽取；或切到「单表映射」拖入已整理好的 Excel/CSV（也可点击「载入示例数据」）。
@@ -76,7 +76,7 @@ Windows 安装版/绿色版由构建流程自动拉取 **llama.cpp 最新稳定�
 2. 选择模型后点击「启动本地模型」，应用会在 `127.0.0.1` 的空闲端口（默认 8082）启动 `llama-server.exe`，并临时把 AI 配置切到该本地服务（模型加载完成后左上角显示本地模型名）；
 3. 点击「停止」会终止 `llama-server` 并恢复启动前的 AI 配置。
 
-边界：模型只允许从工作区 `models/` 目录导入；子进程只监听 `127.0.0.1`，参数以列表传入、不经 shell；日志写入 `logs/llama-server.log`。Linux 绿色包不内置 Windows exe（界面会显示引擎不可用，仍可配置外部 OpenAI 兼容接口；开发环境可用 `ECL_LLAMA_SERVER` 指定二进制）。llama.cpp 为 MIT 许可，其许可证随内置目录一起分发。
+边界：模型只允许从工作区 `models/` 目录导入；子进程只监听 `127.0.0.1`，参数以列表传入、不经 shell；日志写入 `logs/llama-server.log`。启动本地模型不会把原 API Key 写入 `models/local_llm.json`（仅记录原 base/model 与是否原本有 Key，文件权限 0600）；停止、启动失败或应用重启检测到残留状态时会恢复原 AI 配置。Linux 绿色包不内置 Windows exe（界面会显示引擎不可用，仍可配置外部 OpenAI 兼容接口；开发环境可用 `ECL_LLAMA_SERVER` 指定二进制）。llama.cpp 为 MIT 许可，其许可证随内置目录一起分发。
 
 ## 使用流程
 
@@ -126,6 +126,7 @@ ecl-agent/
 │  ├─ desktop.py        桌面启动入口（自动端口、打开浏览器、错误弹窗/日志）
 │  └─ server.py         本地 HTTP 服务（127.0.0.1，静态页面 + API + SSE）
 ├─ core/
+│  ├─ local_llm.py       内置 llama.cpp 本地模型管理（GGUF 导入/启动/停止/配置恢复）
 │  ├─ workspace.py      证据工作区：文档读取、AI 证据抽取、候选合并与校验
 │  ├─ backtest.py       盲算回测实验室（滚动年度指标）
 │  ├─ pipeline.py       A→B→C 流水线、字段标准化、事件回调
@@ -135,10 +136,12 @@ ecl-agent/
 ├─ web/                 index.html / style.css / app.js（无前端框架、无外部 CDN）
 ├─ data/                35 家历史账龄库、核销标签、宏观时序、判分参考（公开年报披露值）、输入模板、workspace_samples 示例工作区；答案册_v1.4.1.xlsx 为研究归档（不打包进应用）
 ├─ docs/                方法契约、汇报稿、测试记录、优化建议、截图
+├─ llama/               构建时拉取的 llama.cpp Windows 预编译包（gitignore；CI 构建时自动拉取并打包）
+├─ licenses/            第三方许可（llama.cpp MIT 等）
 ├─ tests/               pytest 自动化测试 + 数值金标准 golden.json（含 legacy M0 校验）
 ├─ assets/              应用图标（icon.ico / icon.png / icon.svg）
 ├─ installer/           Inno Setup Windows 安装包脚本
-├─ scripts/             Windows zip / Linux tar.gz 打包、package.py / package_linux.py
+├─ scripts/             Windows zip / Linux tar.gz 打包、fetch_llama_cpp.py（拉取 llama.cpp）、package.py / package_linux.py
 ├─ LICENSE              MIT 许可证
 ├─ ECL-Agent.spec       PyInstaller onedir 构建配置
 └─ .github/workflows/build.yml   测试 + Windows/Linux 构建 + 安装包冒烟 + 多平台 Release
@@ -150,7 +153,7 @@ ecl-agent/
 pytest -q
 ```
 
-覆盖：数值金标准回归（模板 4 行 + 历史 163 个数字年份行；M0 等字段 legacy 校验与老版本一致，前瞻因子按显著性修复后更新金标准，见 `tests/golden.json`）、前瞻因子显著性门槛、2000 行缓存性能、2026H1 半年报年份、非标准中文表头/英文表头/合并档/元与万元/计提率 auto·decimal·percent/CSV 编码、手动映射、证据工作区（文档解析、规则/AI 抽取、SSE 抽取进度流、来源校验、合并去重、候选记录在线编辑/删除/重新校验、确认后计量、`prefer_input` 优先使用证据披露值、`ECL_ANSWER_KEY` 外部文件）、报告证据来源附录（Excel/Word/Markdown）、回测实验室（当前口径 + 公司迁徙率收缩 + Huber 稳健回归对照 + Excel/Markdown 导出与下载）、AI mock 请求与重试/回退/跨 origin 重定向保护、API Key 不回显与 Host/Origin 校验、文件上传与路径穿越/跨站拦截、SSE 流水线事件顺序、下载与历史、报告与工单、桌面端口辅助。本地 `pytest` 当前 **80 passed**；方法契约见 [docs/Agent提示词与工作流契约.md](docs/Agent提示词与工作流契约.md)，详见 [docs/测试与验证记录.md](docs/测试与验证记录.md)。
+覆盖：数值金标准回归（模板 4 行 + 历史 163 个数字年份行；M0 等字段 legacy 校验与老版本一致，前瞻因子按显著性修复后更新金标准，见 `tests/golden.json`）、前瞻因子显著性门槛、2000 行缓存性能、2026H1 半年报年份、非标准中文表头/英文表头/合并档/元与万元/计提率 auto·decimal·percent/CSV 编码、手动映射、证据工作区（文档解析、规则/AI 抽取、SSE 抽取进度流、来源文件名/证据摘录弱校验、单位缺失与六档/合并档冲突校验、合并去重、候选记录在线编辑/删除/重新校验、确认后计量、`prefer_input` 优先使用证据披露值、`ECL_ANSWER_KEY` 外部文件）、报告证据来源附录（Excel/Word/Markdown）、回测实验室（当前口径 + 公司迁徙率收缩 + Huber 稳健回归对照 + Excel/Markdown 导出与下载）、AI mock 请求与重试/回退/跨 origin 重定向保护、API Key 不回显/不跨主机复用/重定向保护、Host/Origin 校验、跨站 GET/iframe 拦截、文件上传与路径穿越、内置 llama.cpp 本地模型（假服务真实子进程启动/配置恢复/崩溃恢复/模型导入安全）、SSE 流水线事件顺序、下载与历史、报告与工单、桌面端口辅助。本地 `pytest` 当前 **85 passed**；方法契约见 [docs/Agent提示词与工作流契约.md](docs/Agent提示词与工作流契约.md)，详见 [docs/测试与验证记录.md](docs/测试与验证记录.md)。
 
 **与老版本的行为差异**：
 1. 修复老版本遇到 `2026H1` 时 `int('2026H1')` 崩溃的问题；
@@ -159,7 +162,7 @@ pytest -q
 
 ## 已知限制（诚实版）
 
-- 这是本地工具，不是多用户服务：没有账号体系，服务只绑定 `127.0.0.1`，请勿直接暴露到公网。工作区 AI 抽取质量取决于所配置模型；本地已验证 `Qwen4-35B-A3B-SC117-NVFP4` 可正确跨文件抽取示例工作区，但推理引擎未随安装包打包（需自行提供 OpenAI 兼容服务）。
+- 这是本地工具，不是多用户服务：没有账号体系，服务只绑定 `127.0.0.1`，请勿直接暴露到公网。工作区 AI 抽取质量取决于所配置模型；本地已验证 `Qwen4-35B-A3B-SC117-NVFP4` 可正确跨文件抽取示例工作区。Windows 包已内置 llama.cpp CPU 预编译引擎（见「内置本地模型」），Linux 包未内置；也可以在设置中配置任意外部 OpenAI 兼容接口。
 - PDF 片段解析依赖系统 `pdftotext`；没有该命令的环境会提示改用 TXT/CSV/XLSX 片段。
 - 工作区候选记录需人工确认；规则兜底只可靠处理结构化表格片段，复杂文字标注应配置 AI 或改用单表映射。
 - Windows 内置 llama.cpp 为 CPU 预编译版，加载大模型较慢且推理速度取决于 CPU；模型文件不随安装包分发，需要用户自行导入合法来源的 `.gguf`。该内置引擎目前仅在 Windows 构建中打包，Linux 绿色版未包含。
@@ -186,7 +189,7 @@ pip install -r requirements.txt pyinstaller
 pyinstaller --noconfirm --clean ECL-Agent.spec
 python scripts/package.py
 # 产物：dist\ECL-Agent-windows-x64.zip
-# 安装包（需 Inno Setup 6）：ISCC.exe installer\ecl-agent.iss → dist\ECL-Agent-Setup-3.2.0.exe
+# 安装包（需 Inno Setup 6）：ISCC.exe installer\ecl-agent.iss → dist\ECL-Agent-Setup-3.2.1.exe
 ```
 
 本地 Linux 构建：

@@ -99,6 +99,7 @@ def main():
         return
 
     try:
+        server.recover_local_llm()
         from http.server import ThreadingHTTPServer
         srv = ThreadingHTTPServer(('127.0.0.1', chosen), server.Handler)
         srv.daemon_threads = True

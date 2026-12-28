@@ -63,7 +63,7 @@ def available(res_dir: Path) -> dict:
     return {
         'available': bool(ok),
         'binary': str(b) if ok else None,
-        'reason': None if ok else '当前安装包未包含 llama.cpp 引擎（Windows 构建内置；开发环境可用 ECL_LLAMA_SERVER 指定）',
+        'reason': None if ok else '当前环境未包含 llama.cpp 引擎（Windows 安装包内置；Linux 开发环境可用 ECL_LLAMA_SERVER 指定）',
         'version': ver,
     }
 
@@ -167,8 +167,31 @@ def _save_state_meta(work_dir: Path, data: dict | None):
         else:
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
+            try:
+                os.chmod(f, 0o600)
+            except Exception:  # noqa: BLE001
+                pass
     except Exception:  # noqa: BLE001
         pass
+
+
+def _restore_if_local(work_dir: Path, settings_loader=None, settings_saver=None):
+    """若当前 AI 配置仍指向本管理器启动的本地地址，则恢复启动前的 base/model/key 状态。"""
+    if settings_saver is None:
+        return
+    saved = _load_saved(work_dir)
+    prev = saved.get('prev_settings')
+    if not isinstance(prev, dict):
+        return
+    cur = settings_loader() if settings_loader is not None else {}
+    local_url = saved.get('base_url')
+    if local_url and cur.get('ai_base_url') == local_url:
+        merged = dict(cur)
+        merged['ai_base_url'] = prev.get('ai_base_url', '')
+        merged['ai_model'] = prev.get('ai_model', '')
+        if prev.get('had_key') is False and merged.get('ai_api_key') == 'local-llama':
+            merged['ai_api_key'] = ''
+        settings_saver(merged)
 
 
 def status(work_dir: Path, res_dir: Path) -> dict:
@@ -205,7 +228,7 @@ def status(work_dir: Path, res_dir: Path) -> dict:
         return out
 
 
-def _monitor(work_dir: Path, port: int, proc):
+def _monitor(work_dir: Path, port: int, proc, settings_loader=None, settings_saver=None):
     deadline = time.time() + 600
     while time.time() < deadline:
         if proc.poll() is not None:
@@ -215,6 +238,8 @@ def _monitor(work_dir: Path, port: int, proc):
                     _STATE['running'] = False
                     _STATE['starting'] = False
                     _STATE['error'] = f'llama-server 启动失败（退出码 {proc.returncode}）'
+            _restore_if_local(work_dir, settings_loader, settings_saver)
+            _save_state_meta(work_dir, None)
             return
         if _health_ok(port):
             with _LOCK:
@@ -228,6 +253,7 @@ def _monitor(work_dir: Path, port: int, proc):
         if _STATE.get('proc') is proc and _STATE.get('starting'):
             _STATE['starting'] = False
             _STATE['error'] = 'llama-server 启动超时（10 分钟未就绪）'
+    _restore_if_local(work_dir, settings_loader, settings_saver)
 
 
 def start_model(work_dir: Path, res_dir: Path, model_name: str, port: int | None = None,
@@ -270,13 +296,21 @@ def start_model(work_dir: Path, res_dir: Path, model_name: str, port: int | None
                        'running': False, 'error': None, 'started_at': time.strftime('%Y-%m-%d %H:%M:%S'),
                        'ctx_size': ctx_size})
         if settings_loader is not None and settings_saver is not None:
-            _save_state_meta(work_dir, {'prev_settings': prev, 'port': use_port,
-                                        'model': model_name, 'base_url': f'http://127.0.0.1:{use_port}/v1'})
-            new_settings = dict(prev or {})
-            new_settings.update({'ai_base_url': f'http://127.0.0.1:{use_port}/v1',
-                                 'ai_api_key': 'local-llama', 'ai_model': alias})
+            prev = prev or {}
+            had_key = bool((prev.get('ai_api_key') or '').strip())
+            # 不把真实 API Key 写入 models/local_llm.json；只保存非敏感恢复信息
+            _save_state_meta(work_dir, {
+                'prev_settings': {'ai_base_url': prev.get('ai_base_url', ''), 'ai_model': prev.get('ai_model', ''),
+                                  'had_key': had_key},
+                'port': use_port, 'model': model_name, 'base_url': f'http://127.0.0.1:{use_port}/v1',
+            })
+            new_settings = dict(prev)
+            new_settings.update({'ai_base_url': f'http://127.0.0.1:{use_port}/v1', 'ai_model': alias})
+            if not had_key:
+                new_settings['ai_api_key'] = 'local-llama'
             settings_saver(new_settings)
-        threading.Thread(target=_monitor, args=(work_dir, use_port, proc), daemon=True).start()
+        threading.Thread(target=_monitor, args=(work_dir, use_port, proc, settings_loader, settings_saver),
+                         daemon=True).start()
         return status(work_dir, res_dir)
 
 
@@ -294,15 +328,19 @@ def stop_model(work_dir: Path, res_dir: Path, settings_loader=None, settings_sav
                     pass
         _STATE.update({'proc': None, 'model': None, 'port': None, 'starting': False,
                        'running': False, 'error': None, 'ctx_size': None})
-        saved = _load_saved(work_dir)
-        prev = saved.get('prev_settings')
-        if isinstance(prev, dict) and settings_saver is not None:
-            cur = settings_loader() if settings_loader is not None else {}
-            local_url = saved.get('base_url')
-            if cur.get('ai_base_url') == local_url:
-                settings_saver(prev)
+        _restore_if_local(work_dir, settings_loader, settings_saver)
         _save_state_meta(work_dir, None)
         return status(work_dir, res_dir)
+
+
+def recover_stale(work_dir: Path, settings_loader=None, settings_saver=None):
+    """应用启动时调用：如果上次异常退出遗留了本地模型状态且配置仍指向它，恢复原 AI 配置。"""
+    with _LOCK:
+        if _STATE.get('proc') is not None and _STATE['proc'].poll() is None:
+            return
+        if state_file(work_dir).is_file():
+            _restore_if_local(work_dir, settings_loader, settings_saver)
+            _save_state_meta(work_dir, None)
 
 
 def reset_state():

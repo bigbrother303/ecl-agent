@@ -28,7 +28,7 @@ from email.policy import default as email_default
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = '3.2.0'
+APP_VERSION = '3.2.1'
 IS_WIN = platform.system() == 'Windows'
 IS_MAC = platform.system() == 'Darwin'
 
@@ -359,6 +359,13 @@ def log_error(msg: str):
         pass
 
 
+def recover_local_llm():
+    try:
+        ecl_local_llm.recover_stale(WORK_DIR, settings_loader=load_settings, settings_saver=save_settings)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def safe_name(name: str) -> str:
     base = Path(str(name)).name
     return ''.join(ch for ch in base if ch not in '\\/:*?"<>|') or 'upload.xlsx'
@@ -490,7 +497,8 @@ def run_job_worker(job: dict, q: 'queue.Queue'):
             summary.append({
                 'code': r.get('code'), 'name': r.get('name'), 'year': r.get('year'),
                 'mode': r.get('mode'), 'm0_rate': r.get('m0_rate'), 'm1_rate': r.get('m1_rate'),
-                'disclosed_rate': r.get('disclosed_rate'), 'diff_m0_vs_disclosed_pp': r.get('diff_m0_vs_disclosed_pp'),
+                'disclosed_rate': r.get('disclosed_rate'), 'disclosed_source': r.get('disclosed_source'),
+                'diff_m0_vs_disclosed_pp': r.get('diff_m0_vs_disclosed_pp'),
                 'actual_writeoff': r.get('actual_writeoff'),
             })
         rec = {
@@ -606,10 +614,10 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
         try:
-            # 顶层页面导航允许（浏览器新标签页也可能带 Sec-Fetch-Site: cross-site）；
-            # 跨站的子资源/脚本请求则拒绝，配合 Host 校验防 DNS rebinding。
+            # 顶层页面导航到首页允许（浏览器新标签页/外部链接可能带 Sec-Fetch-Site: cross-site）；
+            # 其余跨站请求（API、iframe、子资源、SSE 抽取流）一律拒绝，防止跨站触发本地副作用。
             cross_site = self.headers.get('Sec-Fetch-Site', '').lower() == 'cross-site'
-            if not self._host_ok() or (cross_site and self.headers.get('Sec-Fetch-Mode', '').lower() != 'navigate'):
+            if not self._host_ok() or (cross_site and path not in ('/', '/index.html')):
                 return self._json({'ok': False, 'error': '仅允许本机界面访问'}, 403)
             if path in ('/', '/index.html'):
                 return self._serve_file(WEB_DIR / 'index.html')
@@ -773,6 +781,9 @@ class Handler(BaseHTTPRequestHandler):
             target = ecl_local_llm.model_import_target(WORK_DIR, filename)
         except Exception as e:  # noqa: BLE001
             return self._json({'ok': False, 'error': str(e)})
+        st0 = ecl_local_llm.status(WORK_DIR, RES_DIR)
+        if (st0.get('running') or st0.get('starting')) and st0.get('model') == target.name:
+            return self._json({'ok': False, 'error': '该模型正在运行，请先停止本地模型再重新导入同名文件'})
         tmp = target.with_name(target.name + '.part')
         got = 0
         try:
@@ -1012,9 +1023,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_workspace_clear(self):
         with WORKSPACE_LOCK:
+            state = load_workspace()
+            _, docs_dir = _workspace_dirs()
+            removed = 0
+            for d in state.get('docs', []):
+                stored = d.get('stored')
+                if not stored:
+                    continue
+                pth = (docs_dir / stored).resolve()
+                if pth.is_relative_to(docs_dir.resolve()) and pth.is_file():
+                    try:
+                        pth.unlink()
+                        removed += 1
+                    except Exception:  # noqa: BLE001
+                        pass
             state = _empty_workspace()
             save_workspace(state)
             payload = workspace_payload(state)
+        payload['removed_files'] = removed
         return self._json(payload)
 
     def _handle_workspace_sample(self):

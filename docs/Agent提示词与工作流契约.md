@@ -98,8 +98,10 @@
 
 1. `python -m pytest -q`（测试见 `tests/`，数值金标准见 `tests/golden.json`）；
 2. `python app/desktop.py` 启动本地服务并打开浏览器（或使用 Windows 安装版 / Linux 绿色版）；
-3. 首页点击「载入示例数据」-> 检查映射与预览 -> 「开始计量」；
-4. 在结果区下载 Excel/Word/PPT/Markdown；输出文件位于工作目录 `outputs/`。
+3. 默认进入「证据工作区」：点击「载入示例工作区」->「AI 抽取候选底稿」（页面 SSE 显示进度）-> 核对候选记录（可编辑/删除）-> 确认 ->「用已确认底稿开始计量」；
+4. 质检/对比：点击 Agent B 节点查看 beta/t/R² 与前瞻因子回退原因；下载 Excel/Word/PPT/Markdown（含证据来源附录）；输出文件位于工作目录 `outputs/`；
+5. 切换到「回测实验室」运行 2022–2025 回测，查看当前口径与替代模型对照，并导出 Excel/Markdown；
+6. 辅助入口「单表映射」：点击「载入示例数据」或上传任意账龄表，检查映射/计提率写法后运行。
 
 
 ## 7. 内置 llama.cpp 本地模型（Windows，v3.2.0）

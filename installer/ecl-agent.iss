@@ -1,6 +1,6 @@
 ; Inno Setup installer for ECL Agent (Windows x64, per-user install, no admin required)
 #define MyAppName "ECL 计量 Agent"
-#define MyAppVersion "3.2.0"
+#define MyAppVersion "3.2.1"
 #define MyAppPublisher "bigbrother303"
 #define MyAppExeName "ECL计量Agent.exe"
 

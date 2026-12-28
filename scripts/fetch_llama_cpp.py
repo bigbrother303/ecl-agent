@@ -22,6 +22,10 @@ import zipfile
 from pathlib import Path
 
 API = 'https://api.github.com/repos/ggml-org/llama.cpp'
+PINNED_STABLE = 'v1.2.0'
+PINNED_TAG = 'b13368'
+PINNED_ASSET = 'llama-b13368-bin-win-cpu-x64.zip'
+PINNED_SHA256 = '6ddc1b22f4d41c191097cb1474e6ccc64d76f006c2b178cb04c61e64cddc103f'
 
 
 def _headers(token: str | None) -> dict:
@@ -47,12 +51,20 @@ def _download(url: str, dest: Path, token: str | None = None):
             f.write(chunk)
 
 
-def resolve_asset(token: str | None) -> tuple[str, dict]:
+def resolve_asset(token: str | None, latest: bool = False) -> tuple[str, dict]:
     forced = os.environ.get('LLAMA_CPP_TAG', '').strip()
-    stable_tag = None
+    stable_tag = PINNED_STABLE
     if forced:
         rel = _get_json(f'{API}/releases/tags/{forced}', token)
         tag = forced
+    elif not latest:
+        # 默认固定到稳定版 v1.2.0 对应的 b13368，保证构建可复现
+        rel = _get_json(f'{API}/releases/tags/{PINNED_TAG}', token)
+        assets = rel.get('assets') or []
+        win = [a for a in assets if a.get('name') == PINNED_ASSET]
+        if not win:
+            raise RuntimeError(f'固定版本 {PINNED_TAG} 缺少资产 {PINNED_ASSET}')
+        return PINNED_TAG, win[0], stable_tag
     else:
         stable = _get_json(f'{API}/releases/latest', token)
         stable_tag = stable.get('tag_name')
@@ -100,6 +112,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument('--out', default=os.environ.get('LLAMA_CPP_OUT', 'llama'))
     ap.add_argument('--force', action='store_true')
+    ap.add_argument('--latest', action='store_true', help='解析最新稳定版（默认固定 v1.2.0/b13368）')
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -108,7 +121,7 @@ def main() -> int:
         print(f'llama.cpp already present: {exe}')
         return 0
     token = os.environ.get('GITHUB_TOKEN') or os.environ.get('GH_TOKEN')
-    tag, asset, stable = resolve_asset(token)
+    tag, asset, stable = resolve_asset(token, latest=args.latest)
     url = asset['browser_download_url']
     print(f'resolving stable={stable} build={tag} asset={asset["name"]} size={asset.get("size")}')
     import shutil
@@ -116,6 +129,8 @@ def main() -> int:
         zpath = Path(td) / asset['name']
         _download(url, zpath, token)
         sha = hashlib.sha256(zpath.read_bytes()).hexdigest()
+        if tag == PINNED_TAG and PINNED_SHA256 and sha != PINNED_SHA256:
+            raise RuntimeError(f'固定版本 {tag} 的 zip SHA256 不匹配：{sha}')
         with zipfile.ZipFile(zpath) as zf:
             safe_extract(zf, out)
     if not exe.is_file():
@@ -125,6 +140,12 @@ def main() -> int:
             print('ERROR: llama-server.exe not found in archive', file=sys.stderr)
             return 1
         exe = found[0]
+    lic = Path(__file__).resolve().parent.parent / 'licenses' / 'llama.cpp-LICENSE'
+    if lic.is_file():
+        try:
+            (out / 'LICENSE-llama.cpp').write_bytes(lic.read_bytes())
+        except Exception:
+            pass
     (out / 'VERSION.json').write_text(json.dumps({
         'stable_release': stable, 'build_tag': tag, 'asset': asset['name'],
         'source_url': url, 'sha256': sha, 'size': asset.get('size'),

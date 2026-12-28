@@ -197,6 +197,8 @@ def test_workspace_extract_stream_record_edit_delete_and_evidence_reports(api_se
     ev_df = pd.read_excel(xlsx, sheet_name='证据来源')
     assert '账龄片段_2024.csv' in ' '.join(ev_df['来源文件'].astype(str).tolist())
     assert '证据摘录' in ev_df.columns
+    res_df = pd.read_excel(xlsx, sheet_name='对比结果')
+    assert '披露值来源' in res_df.columns and '当年实际核销(千元)' in res_df.columns
     md_text = md.read_text(encoding='utf-8')
     assert '证据来源附录' in md_text and '账龄片段_2024.csv' in md_text
     if docx.exists():
@@ -227,3 +229,85 @@ def test_backtest_alternatives_and_exports_api(api_server):
     assert set(['配置', '摘要', '分年度', '个股明细', '口径']) <= set(pd.ExcelFile(out_xlsx).sheet_names)
     code, md_body, _ = http_request(base + '/api/download?name=' + urllib.parse.quote(res['exports']['markdown']))
     assert code == 200 and b'#' in md_body and len(md_body) > 500
+
+
+def test_source_quote_unit_and_merged_conflict_validation():
+    doc_names = {'doc.txt'}
+    doc_texts = {'doc.txt': '中联重科 2024 应收账款合计 1000 万元；1年以内 600 万元；1-2年 200；2-3年 100；3-4年 50；4-5年 30；5年以上 20'}
+    base_raw = {
+        'code': '000157', 'name': '中联重科', 'year': '2024', 'unit': '万元',
+        'ar_total': 1000, 'age_1y': 600, 'age_1_2y': 200, 'age_2_3y': 100,
+        'age_3_4y': 50, 'age_4_5y': 30, 'age_5py': 20,
+        'source_file': 'doc.txt', 'source_locator': 'p1',
+        'evidence_quote': '中联重科 2024 应收账款合计 1000 万元', 'confidence': 0.9,
+    }
+    r_ok = ws.normalize_candidate(dict(base_raw), doc_names, doc_texts)
+    assert r_ok['status'] == 'ready', r_ok['issues']
+    # 空文件名来源：必须判缺失
+    r_empty = ws.normalize_candidate(dict(base_raw, source_file=''), doc_names, doc_texts)
+    assert r_empty['status'] == 'needs_review' and any('来源' in i for i in r_empty['issues'])
+    # 证据摘录中的数字在源文档中不存在：需复核
+    r_fake = ws.normalize_candidate(dict(base_raw, evidence_quote='中联重科 2024 应收账款合计 99999 万元'), doc_names, doc_texts)
+    assert r_fake['status'] == 'needs_review' and any('证据摘录' in i for i in r_fake['issues'])
+    # 缺金额单位：需复核
+    no_unit = dict(base_raw)
+    no_unit.pop('unit')
+    r_unit = ws.normalize_candidate(no_unit, doc_names, doc_texts)
+    assert r_unit['status'] == 'needs_review' and any('金额单位' in i for i in r_unit['issues'])
+    # 同时给六档和合并档：需复核
+    r_merge = ws.normalize_candidate(dict(base_raw, age_3py_merged=200), doc_names, doc_texts)
+    assert r_merge['status'] == 'needs_review' and any('二选一' in i for i in r_merge['issues'])
+
+
+def test_text_fallback_unit_suffix_and_unknown_unit(tmp_path):
+    p1 = tmp_path / 'with_yuan.txt'
+    p1.write_text('中联重科 000157 2024 应收账款合计 1000000 元；1年以内 600000 元；1-2年 200000 元；2-3年 100000 元；3-4年 50000 元；4-5年 30000 元；5年以上 20000 元；公司自披露综合计提率 10%',
+                  encoding='utf-8')
+    d1 = ws.read_document(p1, 'with_yuan.txt')
+    res1 = ws.extract_workspace([d1], {'with_yuan.txt': p1}, {})
+    r1 = res1['records'][0]
+    assert r1['unit'] == '元'
+    assert r1['ar_total'] == pytest.approx(1000.0)  # 1,000,000 元 = 1000 千元
+    assert r1['age_1y'] == pytest.approx(600.0)
+    p2 = tmp_path / 'no_unit.txt'
+    p2.write_text('中联重科 000157 2024 应收账款合计 1000；1年以内 600；1-2年 200；2-3年 100；3-4年 50；4-5年 30；5年以上 20；公司自披露综合计提率 10%',
+                  encoding='utf-8')
+    d2 = ws.read_document(p2, 'no_unit.txt')
+    res2 = ws.extract_workspace([d2], {'no_unit.txt': p2}, {})
+    r2 = res2['records'][0]
+    assert r2['status'] == 'needs_review'
+    assert any('金额单位' in i for i in r2['issues'])
+
+
+def test_workspace_ai_sse_end_to_end_with_mock_chat(api_server, monkeypatch):
+    base = api_server['base']
+    from core import workspace as ws_mod
+    http_json(base + '/api/settings', {'ai_base_url': 'http://127.0.0.1:9/v1',
+                                       'ai_api_key': 'unit-test-key', 'ai_model': 'mock-model'})
+    http_json(base + '/api/workspace/sample', {})
+
+    def fake_chat(settings, payload_docs):
+        return {
+            'records': [{
+                'code': '000157', 'name': '中联重科', 'year': '2024', 'unit': '万元',
+                'ar_total': 2887415.802, 'age_1y': 1687625.198, 'age_1_2y': 378690.03,
+                'age_2_3y': 122082.809, 'age_3_4y': 154733.894, 'age_4_5y': 44475.529,
+                'age_5py': 499808.342, 'disclosed_comp_rate': '15.1224', 'rate_unit': 'percent',
+                'actual_writeoff': 25228.837, 'source_file': '账龄片段_2024.csv',
+                'source_locator': '第3行', 'evidence_quote': '000157 中联重科 2024',
+                'confidence': 0.9,
+            }],
+            'unresolved': [], 'summary': 'mock ai summary',
+        }
+
+    monkeypatch.setattr(ws_mod, '_chat', fake_chat)
+    events = collect_sse(base + '/api/workspace/extract/stream', timeout=30)
+    stages = [e.get('stage') for e in events]
+    assert 'ai_request' in stages and 'ai_parse' in stages and 'validate' in stages and stages[-1] == 'finished'
+    payload = events[-1]['payload']
+    assert payload['mode'] == 'ai' and payload['ai_error'] is None
+    assert len(payload['records']) == 1
+    r = payload['records'][0]
+    assert r['ar_total'] == pytest.approx(28874158.02, rel=1e-6)
+    assert r['disclosed_comp_rate'] == pytest.approx(0.151224, abs=1e-6)
+    assert r['status'] == 'ready', r['issues']

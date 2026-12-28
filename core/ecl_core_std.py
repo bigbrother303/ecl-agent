@@ -79,35 +79,3 @@ def compute_loss_rates(m, q_last=1.0):
     for i in range(4, -1, -1):
         h[i] = m[i] * h[i + 1]
     return h
-
-
-def project_ecl_ledger(projects, macro_shock=0.0):
-    """项目级本地 ECL 计算：对项目台账逐笔计算 PD×LGD×EAD 后汇总。
-    projects: [{'project_id','outstanding_wan','aging_bucket'(0..5),'collateral_cov'(0..1)}]
-    macro_shock: 前瞻景气冲击系数（正数=经济恶化，放大 PD）。
-    """
-    details = []
-    total_ead = 0.0
-    total_ecl = 0.0
-    for p in projects:
-        ead = float(p['outstanding_wan'])
-        bucket = max(0, min(5, int(p['aging_bucket'])))
-        base_pd = [0.015, 0.06, 0.18, 0.38, 0.65, 0.95][bucket]
-        # 前瞻调整 PD（逻辑斯蒂平滑放大），并截断在 [0.01, 0.99]
-        pd_adj = min(0.99, max(0.01, base_pd * (1.0 + 1.5 * macro_shock)))
-        cov = min(1.0, max(0.0, float(p.get('collateral_cov', 0.0))))
-        lgd = min(0.95, max(0.2, 0.85 - 0.55 * cov))  # 抵押越足，违约损失率 LGD 越低
-        ecl = ead * pd_adj * lgd
-        details.append({'project_id': p['project_id'], 'ead_wan': round(ead, 2),
-                        'pd': round(pd_adj, 4), 'lgd': round(lgd, 4),
-                        'ecl_wan': round(ecl, 4)})
-        total_ead += ead
-        total_ecl += ecl
-    details.sort(key=lambda d: d['ecl_wan'], reverse=True)
-    return {
-        'project_count': len(projects),
-        'total_exposure_wan': round(total_ead, 2),
-        'total_ecl_wan': round(total_ecl, 2),
-        'implied_ecl_rate': round(total_ecl / total_ead, 6) if total_ead else 0.0,
-        'top_risk_projects': details[:10],
-    }

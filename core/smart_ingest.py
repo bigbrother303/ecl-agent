@@ -409,7 +409,7 @@ def _detect_unit(raw: pd.DataFrame, header_row: int, header_labels: list[str]) -
         u = _parse_unit(hs)
         if u:
             return u
-    # 3) 按金额量级粗判（仅作兜底，可手动修改）
+    # 3) 不猜测金额量级：无法可靠区分元/万元时返回空，由调用方默认千元并提示用户手动确认
     return ''
 
 

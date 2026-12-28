@@ -341,7 +341,7 @@
   <div class="modal">
     <div class="modal-head"><h3>设置 · AI 识表接口</h3><button class="modal-close" data-close="settingsModal">×</button></div>
     <div class="modal-body">
-      <p class="modal-desc">AI 仅用于识别表格结构与字段映射，数值计算均在本机完成。支持 <b>OpenAI 兼容</b> 接口（OpenAI / DeepSeek / 通义 / Moonshot / vLLM / Ollama 等）。</p>
+      <p class="modal-desc">AI 用于两类工作：单表映射的字段识别，以及证据工作区中阅读上传文档并起草带来源的候选记录。数值计算、账龄勾稽与判卷均由本机代码完成。支持 <b>OpenAI 兼容</b> 接口（OpenAI / DeepSeek / 通义 / Moonshot / vLLM / Ollama 等）。</p>
       <div class="preset-row">
         <button class="chip-btn" data-preset="deepseek">DeepSeek</button>
         <button class="chip-btn" data-preset="openai">OpenAI</button>
@@ -365,7 +365,7 @@
         <div class="modal-tip" id="llmInfo"></div>
         <div class="test-result" id="llmMsg"></div>
       </div>
-      <p class="modal-tip">未配置 API Key 时，系统使用内置规则与手动字段映射，计量与报告生成不受影响。配置云端接口时，识表仅发送工作表预览行到该接口；使用本地模型或内置规则时数据不出本机。API Key 只保存在本机配置文件，页面不会回显明文。</p>
+      <p class="modal-tip">数据外发范围：单表映射只发送工作表预览行；证据工作区抽取会把工作区内已上传文档的文本与表格预览（每份最多约 14,000 字符，表格前 45×18 网格）发送到所配置接口。改用下方内置本地模型或内置规则可避免云端外发。未配置 API Key 时使用内置规则/手动映射；API Key 只保存在本机配置文件，页面不会回显明文。</p>
     </div>
     <div class="modal-foot">
       <button class="btn ghost" id="btnTestAI">测试连接</button>

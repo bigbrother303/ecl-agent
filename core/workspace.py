@@ -20,7 +20,7 @@ from pathlib import Path
 import pandas as pd
 
 from . import smart_ingest as si
-from .pipeline import _norm_code, _norm_year, _six_complete, _year_int
+from .pipeline import _norm_code, _norm_year, _year_int
 
 ALLOWED_SUFFIXES = ('.xlsx', '.xlsm', '.xls', '.csv', '.txt', '.md', '.json', '.pdf')
 AMOUNT_FIELDS = ['ar_total', 'age_1y', 'age_1_2y', 'age_2_3y', 'age_3_4y', 'age_4_5y', 'age_5py',
@@ -233,6 +233,13 @@ def _heuristic_text_records(text: str, filename: str) -> list[dict]:
         unit_m = re.search(r'单位\s*[:：]\s*(亿元|百万元|万元|千元|元)', block)
         if unit_m:
             rec['unit'] = unit_m.group(1)
+        else:
+            suffix_m = re.search(r'\d[\d,]*(?:\.\d+)?\s*(亿元|百万元|万元|千元|元)', block)
+            if suffix_m:
+                rec['unit'] = suffix_m.group(1)
+            else:
+                rec['unit'] = '千元'
+                rec['_unit_unknown'] = True
         patterns = {
             'ar_total': r'(?:应收账款(?:合计|余额|账面余额)?|应收余额)\s*[:：]?\s*([\d,]+(?:\.\d+)?)\s*(?:亿元|百万元|万元|千元|元)?',
             'age_1y': r'1\s*年以内\s*[:：]?\s*([\d,]+(?:\.\d+)?)',
@@ -279,7 +286,7 @@ def heuristic_extract(docs: list[dict], doc_paths: dict[str, Path]) -> dict:
                         'year': str(r.get('year') or ''),
                         'unit': '千元', 'rate_unit': info.get('rate_unit') or 'auto',
                         'source_file': doc['display_name'],
-                        'source_locator': f"{info.get('sheet')}!第{info.get('header_row', 1) + 1 + i}行",
+                        'source_locator': f"{info.get('sheet')}!第{int(r.get('_src_row') or (info.get('header_row', 1) + 1 + i))}行",
                         'evidence_quote': '表格行：' + ' | '.join(str(x) for x in list(r.values)[:8]),
                         'confidence': 0.72,
                     })
@@ -320,13 +327,40 @@ def _sources_of(raw: dict, doc_names: set[str]) -> list[dict]:
     for s in srcs:
         base = Path(str(s['file']).replace('\\', '/')).name
         s['file'] = base
-        if base and base not in doc_names:
+        if not base or base not in doc_names:
             s['missing'] = True
         clean.append(s)
     return clean
 
 
-def normalize_candidate(raw: dict, doc_names: set[str]) -> dict:
+def _norm_for_match(text: str) -> str:
+    s = re.sub(r'[\s,，、|｜;；:：()（）\[\]【】"\'“”‘’]+', '', str(text or '').lower())
+    return s
+
+
+def _quote_supported(quote: str, doc_text: str) -> bool:
+    q = _norm_for_match(quote)
+    if len(q) < 4:
+        return False
+    d = _norm_for_match(doc_text)
+    if q in d:
+        return True
+    nums = [n.rstrip('.') for n in re.findall(r'\d[\d.]*', q) if len(n.rstrip('.')) >= 2]
+    if nums:
+        dnums = [n.rstrip('.') for n in re.findall(r'\d[\d.]*', d) if len(n.rstrip('.')) >= 2]
+        if dnums and all(any(n in x or x in n for x in dnums) for n in nums):
+            return True
+        # 摘录包含数字但无法在原文中找到：不能只凭文字重合放行
+        return False
+    toks = re.findall(r'[\u4e00-\u9fff]{2,}|[a-z0-9]{2,}', q)
+    if toks:
+        hit = sum(1 for t in toks if t in d)
+        if hit / len(toks) >= 0.75:
+            return True
+    return False
+
+
+def normalize_candidate(raw: dict, doc_names: set[str], doc_texts: dict[str, str] | None = None) -> dict:
     normalized = bool(raw.get('_already_normalized'))
     unit = si._parse_unit(raw.get('unit')) or str(raw.get('unit') or '千元')
     if unit not in si.UNIT_FACTOR:
@@ -364,11 +398,18 @@ def normalize_candidate(raw: dict, doc_names: set[str]) -> dict:
         rv = raw.get('disclosed_comp_rate')
         rec['disclosed_comp_rate'] = si._rate_to_decimal(rv, rate_mode) if rv not in (None, '') else None
     # 校验
+    unit_missing = bool(raw.get('_unit_unknown') or raw.get('unit_missing')) or (not normalized and not str(raw.get('unit') or '').strip())
+    if unit_missing:
+        issues.append('未标明金额单位，已按千元解析，请核对（可在编辑中按需调整数值/单位）')
     if not rec['year'] or _year_int(rec['year']) is None:
         issues.append('年份缺失或无法解析')
     if rec['ar_total'] is None or rec['ar_total'] <= 0:
         issues.append('应收账款合计缺失或非正数')
-    has_six = all(rec.get(c) is not None for c in ['age_1y', 'age_1_2y', 'age_2_3y', 'age_3_4y', 'age_4_5y', 'age_5py'])
+    six_all = all(rec.get(c) is not None for c in ['age_1y', 'age_1_2y', 'age_2_3y', 'age_3_4y', 'age_4_5y', 'age_5py'])
+    has_merged = rec.get('age_3py_merged') is not None
+    if six_all and has_merged:
+        issues.append('同时提供了六档账龄与3年以上合并档，请二选一')
+    has_six = six_all and not has_merged
     has_four = all(rec.get(c) is not None for c in ['age_1y', 'age_1_2y', 'age_2_3y', 'age_3py_merged'])
     if has_six and rec['ar_total']:
         s = sum(rec[c] for c in ['age_1y', 'age_1_2y', 'age_2_3y', 'age_3_4y', 'age_4_5y', 'age_5py'])
@@ -378,13 +419,24 @@ def normalize_candidate(raw: dict, doc_names: set[str]) -> dict:
         s = sum(rec[c] for c in ['age_1y', 'age_1_2y', 'age_2_3y', 'age_3py_merged'])
         if abs(s - rec['ar_total']) > 2.0:
             issues.append(f'四档之和与应收合计相差 {s - rec["ar_total"]:,.2f} 千元（容差 ±2）')
-    else:
+    elif not (six_all and has_merged):
         issues.append('账龄分档不完整（需六档或 1年以内/1-2/2-3/3年以上合并 四档）')
     if not rec['code']:
         issues.append('缺少公司代码/名称')
     sources = _sources_of(raw, doc_names)
     if not sources or all(s.get('missing') for s in sources):
         issues.append('缺少有效来源文件引用')
+    else:
+        if all(not str(s.get('quote') or '').strip() for s in sources):
+            issues.append('缺少证据摘录，请人工核对来源')
+        elif doc_texts:
+            for src in sources:
+                if src.get('missing') or not src.get('quote'):
+                    continue
+                corpus = doc_texts.get(src.get('file'))
+                if corpus is not None and not _quote_supported(src['quote'], corpus):
+                    issues.append(f'证据摘录未能与来源文档直接匹配（{src.get("file")}），请人工核对')
+                    break
     try:
         conf = float(raw.get('confidence'))
         conf = max(0.0, min(1.0, conf))
@@ -399,6 +451,7 @@ def normalize_candidate(raw: dict, doc_names: set[str]) -> dict:
         'notes': str(raw.get('notes') or ''),
         'issues': issues,
         'status': 'ready' if not issues else 'needs_review',
+        'unit_missing': unit_missing,
         'confirmed': False,
     })
     return rec
@@ -439,12 +492,12 @@ def update_candidate(rec: dict, patch: dict, doc_names: set[str]) -> dict:
     return new
 
 
-def merge_candidates(raw_records: list[dict], doc_names: set[str]) -> list[dict]:
+def merge_candidates(raw_records: list[dict], doc_names: set[str], doc_texts: dict[str, str] | None = None) -> list[dict]:
     """同一公司-年份的多条候选合并字段与来源；再统一做本地校验。"""
     merged: dict[tuple[str, str], dict] = {}
     order: list[tuple[str, str]] = []
     for raw in raw_records:
-        rec = normalize_candidate({**raw, '_already_normalized': raw.get('_already_normalized', False)}, doc_names)
+        rec = normalize_candidate({**raw, '_already_normalized': raw.get('_already_normalized', False)}, doc_names, doc_texts)
         key = (rec['code'], rec['year'])
         if key in merged:
             cur = merged[key]
@@ -467,8 +520,9 @@ def merge_candidates(raw_records: list[dict], doc_names: set[str]) -> list[dict]
             **{k: cur.get(k) for k in FIELD_KEYS + ['unit', 'rate_unit', 'confidence', 'notes']},
             'sources': cur['sources'], 'source_file': cur['source_file'],
             'source_locator': cur['source_locator'], 'evidence_quote': cur['evidence_quote'],
+            'unit_missing': cur.get('unit_missing'),
             '_already_normalized': True,
-        }, doc_names)
+        }, doc_names, doc_texts)
         recheck['id'] = cur['id']
         out.append(recheck)
     return out
@@ -522,7 +576,24 @@ def extract_workspace(docs: list[dict], doc_paths: dict[str, Path], settings: di
         summary = res['summary']
     emit('validate', message=f'正在合并 {len(raw_records)} 条原始记录并校验账龄勾稽…')
     doc_names = {d['display_name'] for d in docs}
-    records = merge_candidates(raw_records, doc_names)
+    doc_texts = {}
+    for d in docs:
+        pth = doc_paths.get(d['display_name'])
+        if pth is None:
+            continue
+        try:
+            payload = doc_for_prompt(d, pth)
+            if payload.get('kind') == 'table':
+                parts = []
+                for sh in payload.get('sheets', []):
+                    for row in sh.get('rows', []):
+                        parts.append(' '.join(str(c) for c in row if str(c) != ''))
+                doc_texts[d['display_name']] = '\n'.join(parts)
+            else:
+                doc_texts[d['display_name']] = str(payload.get('text') or '')
+        except Exception:  # noqa: BLE001
+            pass
+    records = merge_candidates(raw_records, doc_names, doc_texts)
     ready = sum(1 for r in records if r.get('status') == 'ready')
     emit('done', message=f'完成：{len(records)} 条候选记录（通过校验 {ready} 条）',
          total_records=len(records), ready_records=ready)
@@ -579,20 +650,3 @@ def ledger_summary(docs: list[dict], records: list[dict], unresolved: list[dict]
         'unresolved_count': len(unresolved),
         'can_run': any(r.get('confirmed') and r.get('status') == 'ready' for r in records),
     }
-
-
-def evidence_appendix(records: list[dict]) -> list[dict]:
-    """给报告附录用的已确认证据记录（含来源列表）。"""
-    out = []
-    for rec in records:
-        if not rec.get('confirmed'):
-            continue
-        out.append({
-            'code': rec.get('code'), 'name': rec.get('name'), 'year': rec.get('year'),
-            'disclosed_comp_rate': rec.get('disclosed_comp_rate'),
-            'actual_writeoff': rec.get('actual_writeoff'),
-            'confidence': rec.get('confidence'),
-            'sources': rec.get('sources') or [],
-            'notes': rec.get('notes') or '',
-        })
-    return out

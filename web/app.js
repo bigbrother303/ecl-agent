@@ -802,7 +802,7 @@
       <div class="sum-tile"><b>${pct(avgM0)}</b><span>平均盲算 M0</span></div>
       <div class="sum-tile"><b>${matched.length ? pp(avgAbsDiff) + ' pp' : '—'}</b><span>平均 |M0−披露|</span></div>`;
 
-    const cols = ['公司', '年份', '口径', '盲算 M0', 'M1 前瞻', '公司自披露', 'M0−披露 (pp)', '行业平均', '历史均值', '次年核销(千元)'];
+    const cols = ['公司', '年份', '口径', '盲算 M0', 'M1 前瞻', '公司自披露', 'M0−披露 (pp)', '行业平均', '历史均值', '当年实际核销(千元)'];
     let html = '<tr>' + cols.map((c) => `<th>${c}</th>`).join('') + '</tr>';
     if (!results.length) {
       html += `<tr><td colspan="${cols.length}" style="text-align:center;color:var(--dim)">没有可计量的有效行，请检查输入数据或字段映射</td></tr>`;
@@ -979,16 +979,16 @@
     const rs = ev.results || [];
     let html = `<h4>判卷对比</h4>`;
     if (!rs.length) return html + '<p>无有效盲算样本，暂无法判卷。</p>';
-    html += `<div class="table-wrap"><table><tr><th>公司</th><th>年份</th><th>M0</th><th>M1</th><th>公司披露</th><th>M0−披露 pp</th><th>行业平均</th><th>次年核销</th></tr>`;
+    html += `<div class="table-wrap"><table><tr><th>公司</th><th>年份</th><th>M0</th><th>M1</th><th>公司披露</th><th>M0−披露 pp</th><th>行业平均</th><th>当年实际核销</th></tr>`;
     rs.forEach((r) => {
       const d = r.diff_m0_vs_disclosed_pp;
       html += `<tr><td>${esc(r.name)}</td><td>${esc(r.year)}</td><td>${pct(r.m0_rate)}</td><td>${pct(r.m1_rate)}</td><td>${pct(r.disclosed_rate)}${r.disclosed_source === 'input' ? ' <span class="drawer-pill">输入提供</span>' : ''}</td><td>${d == null ? '—' : pp(d)}</td><td>${pct(r.industry_avg_rate)}</td><td>${r.actual_writeoff == null ? '—' : num(r.actual_writeoff, 2)}</td></tr>`;
     });
     html += '</table></div>';
     html += `<h4>口径说明</h4><ul>
-      <li>盲算结果锁定后，C 阶段才读取判分参考库中的公司自披露综合计提率与次年实际核销。</li>
+      <li>盲算结果锁定后，C 阶段才读取判分参考数据中的公司自披露综合计提率与当年实际核销。</li>
       <li>「行业平均」= 同年判分参考库全样本公司自披露综合计提率均值。</li>
-      <li>综合计提率是存量、全周期口径；次年实际核销是单年流量口径，两者口径不同，不宜直接相减作为优劣判断。</li>
+      <li>综合计提率是存量、全周期口径；实际核销为该评估年度同年披露值，是单年流量口径，两者口径不同，不宜直接相减作为优劣判断。</li>
       <li>差异绝对值 &gt; 3 个百分点会进入复核工单。</li></ul>`;
     return html;
   }
@@ -1224,7 +1224,7 @@
         const pretty = ts.length >= 15 ? `${ts.slice(0, 4)}-${ts.slice(4, 6)}-${ts.slice(6, 8)} ${ts.slice(9, 11)}:${ts.slice(11, 13)}:${ts.slice(13, 15)}` : ts;
         return `<div class="history-item">
           <div class="history-top"><span class="history-file">${esc(h.file_name)}</span><span class="history-time">${esc(pretty)}</span></div>
-          <div class="history-meta"><span>有效样本 ${h.n_valid}/${h.n_input}</span><span>校验拦截 ${h.n_errors}</span><span>${h.mode === 'ai' ? 'AI 识表' : h.mode === 'manual' ? '手动映射' : '规则识表'}</span></div>
+          <div class="history-meta"><span>有效样本 ${h.n_valid}/${h.n_input}</span><span>校验拦截 ${h.n_errors}</span><span>${h.mode === 'workspace' ? '证据工作区' : h.mode === 'ai' ? 'AI 识表' : h.mode === 'manual' ? '手动映射' : '规则识表'}</span></div>
           <div class="history-links">${links || '<span style="color:var(--dim);font-size:11.5px">无文件</span>'}</div>
         </div>`;
       }).join('');
@@ -1430,7 +1430,7 @@
   }
 
   async function clearWorkspace() {
-    if (!confirm('确认清空当前工作区（文档与候选记录）？已生成的历史交付物不会删除。')) return;
+    if (!confirm('确认清空当前工作区（文档与候选记录）？已上传的工作区文件副本也会被删除，历史交付物不会删除。')) return;
     try {
       const res = await api('/api/workspace/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
       if (res.ok) { S.ws = res; renderWorkspace(); toast('工作区已清空', 'ok'); }
@@ -1470,6 +1470,7 @@
         <span class="ws-doc-meta">${d.kind === 'pdf' ? 'PDF' : d.kind === 'table' ? '表格' : '文本'} · ${fmtBytes(d.size)}</span>
       </div>`).join('');
     $('#btnWsExtract').disabled = !docs.length;
+    $('#btnWsExtract').textContent = hasAI() ? 'AI 抽取候选底稿' : '抽取候选底稿（规则兜底）';
     const modeText = ws.mode === 'ai' ? 'AI 抽取' : ws.mode === 'rules' ? '规则兜底' : '未抽取';
     $('#wsModeBadge').textContent = modeText;
     let summaryHtml = '';
@@ -1549,7 +1550,7 @@
       <div class="sum-tile"><b>${fmtPp(s.mae_m0_shrunk_pp)}</b><span>公司迁徙率收缩 M0 MAE</span></div>
       <div class="sum-tile"><b>${fmtPp(s.mae_robust_m1_pp)}</b><span>稳健回归 M1 MAE（实验）</span></div>
       <div class="sum-tile"><b>${fmtCorr(s.corr_m0_disclosed)}</b><span>M0−披露相关系数</span></div>
-      <div class="sum-tile"><b>${s.n_significant_years || 0} / ${s.n_fallback_years || 0}</b><span>前瞻显著 / 回退年度样本</span></div>`;
+      <div class="sum-tile"><b>${s.n_significant_years || 0} / ${s.n_fallback_years || 0}</b><span>前瞻显著 / 回退 样本行</span></div>`;
     const ex = result.exports || {};
     const dl = [];
     if (ex.xlsx) dl.push(`<a class="dl-btn" href="/api/download?name=${encodeURIComponent(ex.xlsx)}"><span class="ext">XLSX</span>导出回测 Excel</a>`);
