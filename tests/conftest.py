@@ -196,6 +196,8 @@ def api_server(tmp_path, monkeypatch):
     monkeypatch.setattr(srv, 'CONFIG_FILE', work / 'ecl_agent_config.json')
     monkeypatch.setattr(srv, 'LOG_DIR', logs)
     monkeypatch.setattr(srv, '_delayed_exit', lambda: None)
+    from core import local_llm as _llm
+    _llm.reset_state()
     with srv.JOBS_LOCK:
         srv.JOBS.clear()
 
@@ -212,6 +214,7 @@ def api_server(tmp_path, monkeypatch):
     finally:
         httpd.shutdown()
         httpd.server_close()
+        _llm.reset_state()
         with srv.JOBS_LOCK:
             srv.JOBS.clear()
 

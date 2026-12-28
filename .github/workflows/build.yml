@@ -41,6 +41,11 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
+      - name: Fetch bundled llama.cpp (Windows CPU prebuilt)
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python scripts/fetch_llama_cpp.py --out llama
       - name: Build onedir exe
         shell: bash
         run: pyinstaller --noconfirm --clean ECL-Agent.spec
@@ -54,18 +59,21 @@ jobs:
         shell: pwsh
         run: |
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\ecl-agent.iss
-          Get-Item dist\ECL-Agent-Setup-3.1.0.exe | Select-Object Name,Length
+          Get-Item dist\ECL-Agent-Setup-3.2.0.exe | Select-Object Name,Length
       - name: Smoke test installer (silent)
         shell: pwsh
         run: |
           $dir = Join-Path $env:RUNNER_TEMP "ECLInstalled"
-          $p = Start-Process -FilePath "dist\ECL-Agent-Setup-3.1.0.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=`"$dir`"" -Wait -PassThru
+          $p = Start-Process -FilePath "dist\ECL-Agent-Setup-3.2.0.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=`"$dir`"" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "installer failed: $($p.ExitCode)" }
           if (-not (Test-Path (Join-Path $dir "ECL计量Agent.exe"))) { throw "installed exe missing" }
           Write-Host "installer smoke test ok: $dir"
       - name: Smoke test exe API
         shell: pwsh
         run: |
+          $llama = "dist\ECL计量Agent\_internal\llama\llama-server.exe"
+          if (-not (Test-Path $llama)) { throw "bundled llama-server.exe missing" }
+          & $llama --version | Out-Host
           $p = Start-Process -FilePath "dist\ECL计量Agent\ECL计量Agent.exe" -ArgumentList "--port","8799","--no-browser" -PassThru
           Start-Sleep -Seconds 6
           $meta = Invoke-RestMethod -Uri "http://127.0.0.1:8799/api/meta" -TimeoutSec 5
@@ -80,7 +88,7 @@ jobs:
           name: ECL-Agent-windows-x64
           path: |
             dist/ECL-Agent-windows-x64.zip
-            dist/ECL-Agent-Setup-3.1.0.exe
+            dist/ECL-Agent-Setup-3.2.0.exe
           if-no-files-found: error
 
   build-linux:
@@ -143,7 +151,7 @@ jobs:
           ls -lh release-assets
           gh release create "${{ github.ref_name }}" \
             release-assets/ECL-Agent-windows-x64.zip \
-            release-assets/ECL-Agent-Setup-3.1.0.exe \
+            release-assets/ECL-Agent-Setup-3.2.0.exe \
             release-assets/ECL-Agent-linux-x64.tar.gz \
             --title "ECL 计量 Agent ${{ github.ref_name }}" \
             --generate-notes

@@ -352,6 +352,19 @@
       <label class="check-row" id="clearKeyRow" hidden><input type="checkbox" id="chkClearKey"><span>清除已保存的 API Key</span></label>
       <label class="field full"><span>模型名</span><input type="text" id="setModel" placeholder="deepseek-chat" autocomplete="off"></label>
       <div class="test-result" id="testResult"></div>
+      <div class="local-llm-box" id="localLlmBox">
+        <div class="card-head"><h3>本地模型（内置 llama.cpp）</h3><span class="mode-badge" id="llmStatusBadge">检查中…</span></div>
+        <p class="modal-tip" id="llmAvailability">正在检查内置 llama.cpp 引擎…</p>
+        <div class="local-llm-row">
+          <select id="llmModelSelect"></select>
+          <input type="file" id="llmGgufInput" accept=".gguf" hidden>
+          <button class="btn ghost small" id="btnImportGguf">导入 GGUF 模型</button>
+          <button class="btn ghost small" id="btnStartLocal">启动本地模型</button>
+          <button class="btn ghost small" id="btnStopLocal">停止</button>
+        </div>
+        <div class="modal-tip" id="llmInfo"></div>
+        <div class="test-result" id="llmMsg"></div>
+      </div>
       <p class="modal-tip">未配置 API Key 时，系统使用内置规则与手动字段映射，计量与报告生成不受影响。配置云端接口时，识表仅发送工作表预览行到该接口；使用本地模型或内置规则时数据不出本机。API Key 只保存在本机配置文件，页面不会回显明文。</p>
     </div>
     <div class="modal-foot">

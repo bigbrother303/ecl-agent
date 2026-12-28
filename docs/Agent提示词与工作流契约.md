@@ -100,3 +100,12 @@
 2. `python app/desktop.py` 启动本地服务并打开浏览器（或使用 Windows 安装版 / Linux 绿色版）；
 3. 首页点击「载入示例数据」-> 检查映射与预览 -> 「开始计量」；
 4. 在结果区下载 Excel/Word/PPT/Markdown；输出文件位于工作目录 `outputs/`。
+
+
+## 7. 内置 llama.cpp 本地模型（Windows，v3.2.0）
+
+- 随包引擎：`_internal/llama/llama-server.exe`（llama.cpp 稳定版对应 Windows x64 CPU 预编译包，由 `scripts/fetch_llama_cpp.py` 在构建时拉取，版本记录在 `llama/VERSION.json`）。
+- 模型管理：`core/local_llm.py`；用户通过 `POST /api/models/import` 把 `.gguf` 流式导入工作区 `models/`；模型只能来自该目录。
+- 启动：`POST /api/local-llm/start {model, ctx_size?}` 以参数列表启动 `llama-server -m <model> --host 127.0.0.1 --port <free> -c <ctx> --alias <stem>`，轮询 `/health`/`/v1/models`；`POST /api/local-llm/stop` 终止进程。
+- 配置切换：启动时保存原 AI 配置并切换到 `http://127.0.0.1:<port>/v1`（占位 Key `local-llama`，模型别名 `<stem>`）；停止且当前配置仍指向本地服务时恢复原配置；状态文件在工作区 `models/local_llm.json`，日志在 `logs/llama-server.log`。
+- 边界：不执行 shell、不允许任意路径二进制/模型、只监听 127.0.0.1；Linux 构建不包含 Windows exe；开发/测试可用 `ECL_LLAMA_SERVER` 指向假服务二进制。

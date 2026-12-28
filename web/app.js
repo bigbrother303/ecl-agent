@@ -143,6 +143,13 @@
     $$('.chip-btn[data-preset]').forEach((b) => b.addEventListener('click', () => applyPreset(b.dataset.preset)));
     $('#btnTestAI').addEventListener('click', testAI);
     $('#btnSaveSettings').addEventListener('click', saveSettings);
+    $('#btnImportGguf').addEventListener('click', () => $('#llmGgufInput').click());
+    $('#llmGgufInput').addEventListener('change', () => {
+      const f = $('#llmGgufInput').files[0];
+      if (f) { importGguf(f); $('#llmGgufInput').value = ''; }
+    });
+    $('#btnStartLocal').addEventListener('click', startLocalModel);
+    $('#btnStopLocal').addEventListener('click', stopLocalModel);
 
     $('#btnOpenFolder').addEventListener('click', openFolder);
     $('#btnOpenFolderTop').addEventListener('click', openFolder);
@@ -1015,6 +1022,7 @@
     $('#testResult').textContent = '';
     $('#testResult').className = 'test-result';
     $('#settingsModal').hidden = false;
+    loadLocalLlm();
   }
 
   function applyPreset(name) {
@@ -1071,6 +1079,133 @@
       $('#settingsModal').hidden = true;
       toast('设置已保存', 'ok');
     } catch (e) { toast(e.message, 'err'); }
+  }
+
+  function syncSettingsForm(settings) {
+    if (!settings) return;
+    S.settings = settings;
+    $('#setBaseUrl').value = settings.ai_base_url || '';
+    $('#setModel').value = settings.ai_model || '';
+    $('#setApiKey').value = '';
+    $('#setApiKey').placeholder = settings.ai_api_key_set ? '已保存（留空保持不变）' : 'sk-…（仅保存在本机，不会回显）';
+    $('#clearKeyRow').hidden = !settings.ai_api_key_set;
+    updateAiPill();
+  }
+
+  async function loadLocalLlm() {
+    try {
+      const st = await api('/api/local-llm');
+      if (st.ok) { S.localLlm = st; renderLocalLlm(st); }
+    } catch (e) {
+      $('#llmAvailability').textContent = '读取本地模型状态失败：' + e.message;
+    }
+  }
+
+  function renderLocalLlm(st) {
+    const badge = $('#llmStatusBadge');
+    badge.className = 'mode-badge ' + (st.running ? 'ai' : st.available ? 'rules' : 'manual');
+    badge.textContent = st.running ? '运行中' : st.starting ? '启动中' : st.available ? '引擎就绪' : '无内置引擎';
+    const ver = st.version || {};
+    if (!st.available) {
+      $('#llmAvailability').textContent = st.reason || '当前安装包未包含 llama.cpp 引擎；仍可导入 GGUF 文件备用，或配置外部 OpenAI 兼容接口。';
+    } else {
+      $('#llmAvailability').textContent = `内置 llama.cpp ${ver.build_tag || ''}${ver.stable_release ? '（稳定版 ' + ver.stable_release + '）' : ''}；支持 Windows x64 CPU 推理。导入 .gguf 后一键启动，停止时自动恢复原 AI 配置。`;
+    }
+    const sel = $('#llmModelSelect');
+    const models = st.models || [];
+    const prev = sel.value || S.localLlmSelected || '';
+    sel.innerHTML = models.length
+      ? models.map((m) => `<option value="${esc(m.name)}">${esc(m.name)}（${(m.size / 1024 / 1024).toFixed(1)} MB）</option>`).join('')
+      : '<option value="">尚未导入 GGUF 模型</option>';
+    if (models.some((m) => m.name === prev)) sel.value = prev;
+    S.localLlmSelected = sel.value;
+    $('#btnStartLocal').disabled = !st.available || !models.length || st.running || st.starting;
+    $('#btnStopLocal').disabled = !(st.running || st.starting);
+    $('#btnImportGguf').disabled = st.running || st.starting;
+    let info = '';
+    if (st.running || st.starting) {
+      info = `模型：${st.model}\n地址：${st.base_url}${st.pid ? ' · PID ' + st.pid : ''}${st.error ? '\n错误：' + st.error : ''}`;
+    } else if (st.error) {
+      info = '错误：' + st.error;
+    }
+    if (st.error && st.log_tail) info += '\n日志：\n' + st.log_tail;
+    $('#llmInfo').textContent = info;
+    if (st.starting) {
+      if (S.llmPoll) clearTimeout(S.llmPoll);
+      S.llmPoll = setTimeout(async () => {
+        if (!$('#settingsModal').hidden) {
+          try {
+            const ns = await api('/api/local-llm');
+            if (ns.ok) { S.localLlm = ns; renderLocalLlm(ns); if (ns.running) { $('#llmMsg').className = 'test-result ok'; $('#llmMsg').textContent = '本地模型已就绪，AI 配置已切到本地服务。'; } }
+          } catch (e) {}
+        }
+      }, 1500);
+    }
+  }
+
+  async function importGguf(file) {
+    const msg = $('#llmMsg');
+    if (!/\.gguf$/i.test(file.name)) { msg.className = 'test-result bad'; msg.textContent = '只支持导入 .gguf 文件'; return; }
+    msg.className = 'test-result pending';
+    msg.textContent = `正在导入 ${file.name}（${(file.size / 1024 / 1024).toFixed(1)} MB），文件会保存到工作区 models/ 目录…`;
+    $('#btnImportGguf').disabled = true;
+    try {
+      const res = await api('/api/models/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream', 'X-Filename': encodeURIComponent(file.name) },
+        body: file,
+      });
+      if (!res.ok) throw new Error(res.error || '导入失败');
+      S.localLlm = res.status;
+      S.localLlmSelected = res.model;
+      renderLocalLlm(res.status);
+      $('#llmModelSelect').value = res.model;
+      msg.className = 'test-result ok';
+      msg.textContent = `已导入 ${res.model}，可以点击「启动本地模型」。`;
+    } catch (e) {
+      msg.className = 'test-result bad';
+      msg.textContent = e.message || '导入失败';
+      $('#btnImportGguf').disabled = false;
+    }
+  }
+
+  async function startLocalModel() {
+    const model = $('#llmModelSelect').value;
+    const msg = $('#llmMsg');
+    if (!model) { msg.className = 'test-result bad'; msg.textContent = '请先导入并选择一个 .gguf 模型'; return; }
+    msg.className = 'test-result pending';
+    msg.textContent = '正在启动内置 llama-server 并加载模型…';
+    try {
+      const res = await api('/api/local-llm/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model, ctx_size: 4096 }) });
+      if (!res.ok) throw new Error(res.error || '启动失败');
+      if (res.settings) syncSettingsForm(res.settings);
+      S.localLlm = res.status;
+      renderLocalLlm(res.status);
+      msg.className = 'test-result pending';
+      msg.textContent = 'llama-server 启动中；模型加载完成后状态会变为运行中。';
+    } catch (e) {
+      msg.className = 'test-result bad';
+      msg.textContent = e.message || '启动失败';
+      loadLocalLlm();
+    }
+  }
+
+  async function stopLocalModel() {
+    const msg = $('#llmMsg');
+    msg.className = 'test-result pending';
+    msg.textContent = '正在停止本地模型…';
+    try {
+      const res = await api('/api/local-llm/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      if (!res.ok) throw new Error(res.error || '停止失败');
+      if (res.settings) syncSettingsForm(res.settings);
+      S.localLlm = res.status;
+      renderLocalLlm(res.status);
+      msg.className = 'test-result ok';
+      msg.textContent = '已停止本地模型，并恢复启动前的 AI 配置。';
+    } catch (e) {
+      msg.className = 'test-result bad';
+      msg.textContent = e.message || '停止失败';
+    }
   }
 
   async function openHistory() {

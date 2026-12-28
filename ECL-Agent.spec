@@ -11,6 +11,8 @@ DATAS = [
     (str(ROOT / 'docs'), 'docs'),
     (str(ROOT / 'data' / 'workspace_samples'), 'data/workspace_samples'),
 ] + [(str(ROOT / 'data' / f), 'data') for f in DATA_FILES]
+if sys.platform == 'win32' and (ROOT / 'llama').is_dir():
+    DATAS.append((str(ROOT / 'llama'), 'llama'))
 HIDDEN = [
     'server',
     'core',

@@ -29,7 +29,7 @@
 
 ### 方式一：Windows（推荐）
 
-- **安装版（推荐）**：到 [Releases](https://github.com/bigbrother303/ecl-agent/releases) 下载并双击 **`ECL-Agent-Setup-3.1.0.exe`**，按向导安装（无需管理员权限）；完成后自动创建桌面与开始菜单快捷方式，并启动 `ECL计量Agent.exe`。
+- **安装版（推荐）**：到 [Releases](https://github.com/bigbrother303/ecl-agent/releases) 下载并双击 **`ECL-Agent-Setup-3.2.0.exe`**，按向导安装（无需管理员权限）；完成后自动创建桌面与开始菜单快捷方式，并启动 `ECL计量Agent.exe`。
 - **绿色版**：下载 **`ECL-Agent-windows-x64.zip`**，解压后双击 `ECL计量Agent.exe` 即可（免安装，便于放到 U 盘或共享目录）。
 1. 启动后会打开本地页面 `http://127.0.0.1:8765`。
 2. 默认进入「证据工作区」：可点击「载入示例工作区」体验表格片段 + 文字标注的 AI 抽取；或切到「单表映射」拖入已整理好的 Excel/CSV（也可点击「载入示例数据」）。
@@ -67,6 +67,16 @@ pytest -q
 
 - API Key 只写入本机工作目录的 `ecl_agent_config.json`（`.gitignore` 忽略；POSIX 下权限 0600），不会入库或随仓库分发；`/api/settings` 只返回 `ai_api_key_set` 布尔值，不回显明文 Key，页面留空即保持原 Key，可显式勾选清除。服务仅监听 `127.0.0.1`，并校验 Host/Origin 防 DNS rebinding 与跨站请求；AI 请求拒绝跨域名重定向。
 - 点「测试连接」会请求一次模型接口确认可用；不填 Key 时页面显示「内置规则识表」，所有功能仍可用。
+
+### 内置本地模型（Windows：llama.cpp + GGUF 导入）
+
+Windows 安装版/绿色版由构建流程自动拉取 **llama.cpp 最新稳定版对应的 Windows x64 CPU 预编译包**（当前稳定版 v1.2.0 的 nightly-tag `b13368`，见 `llama/VERSION.json`；拉取脚本 `scripts/fetch_llama_cpp.py`），并打包到 `_internal/llama/`。在页面「设置 → 本地模型（内置 llama.cpp）」里：
+
+1. 点击「导入 GGUF 模型」选择本地 `.gguf` 文件，文件以流式上传方式保存到工作区 `models/` 目录；
+2. 选择模型后点击「启动本地模型」，应用会在 `127.0.0.1` 的空闲端口（默认 8082）启动 `llama-server.exe`，并临时把 AI 配置切到该本地服务（模型加载完成后左上角显示本地模型名）；
+3. 点击「停止」会终止 `llama-server` 并恢复启动前的 AI 配置。
+
+边界：模型只允许从工作区 `models/` 目录导入；子进程只监听 `127.0.0.1`，参数以列表传入、不经 shell；日志写入 `logs/llama-server.log`。Linux 绿色包不内置 Windows exe（界面会显示引擎不可用，仍可配置外部 OpenAI 兼容接口；开发环境可用 `ECL_LLAMA_SERVER` 指定二进制）。llama.cpp 为 MIT 许可，其许可证随内置目录一起分发。
 
 ## 使用流程
 
@@ -140,7 +150,7 @@ ecl-agent/
 pytest -q
 ```
 
-覆盖：数值金标准回归（模板 4 行 + 历史 163 个数字年份行；M0 等字段 legacy 校验与老版本一致，前瞻因子按显著性修复后更新金标准，见 `tests/golden.json`）、前瞻因子显著性门槛、2000 行缓存性能、2026H1 半年报年份、非标准中文表头/英文表头/合并档/元与万元/计提率 auto·decimal·percent/CSV 编码、手动映射、证据工作区（文档解析、规则/AI 抽取、SSE 抽取进度流、来源校验、合并去重、候选记录在线编辑/删除/重新校验、确认后计量、`prefer_input` 优先使用证据披露值、`ECL_ANSWER_KEY` 外部文件）、报告证据来源附录（Excel/Word/Markdown）、回测实验室（当前口径 + 公司迁徙率收缩 + Huber 稳健回归对照 + Excel/Markdown 导出与下载）、AI mock 请求与重试/回退/跨 origin 重定向保护、API Key 不回显与 Host/Origin 校验、文件上传与路径穿越/跨站拦截、SSE 流水线事件顺序、下载与历史、报告与工单、桌面端口辅助。本地 `pytest` 当前 **77 passed**；方法契约见 [docs/Agent提示词与工作流契约.md](docs/Agent提示词与工作流契约.md)，详见 [docs/测试与验证记录.md](docs/测试与验证记录.md)。
+覆盖：数值金标准回归（模板 4 行 + 历史 163 个数字年份行；M0 等字段 legacy 校验与老版本一致，前瞻因子按显著性修复后更新金标准，见 `tests/golden.json`）、前瞻因子显著性门槛、2000 行缓存性能、2026H1 半年报年份、非标准中文表头/英文表头/合并档/元与万元/计提率 auto·decimal·percent/CSV 编码、手动映射、证据工作区（文档解析、规则/AI 抽取、SSE 抽取进度流、来源校验、合并去重、候选记录在线编辑/删除/重新校验、确认后计量、`prefer_input` 优先使用证据披露值、`ECL_ANSWER_KEY` 外部文件）、报告证据来源附录（Excel/Word/Markdown）、回测实验室（当前口径 + 公司迁徙率收缩 + Huber 稳健回归对照 + Excel/Markdown 导出与下载）、AI mock 请求与重试/回退/跨 origin 重定向保护、API Key 不回显与 Host/Origin 校验、文件上传与路径穿越/跨站拦截、SSE 流水线事件顺序、下载与历史、报告与工单、桌面端口辅助。本地 `pytest` 当前 **80 passed**；方法契约见 [docs/Agent提示词与工作流契约.md](docs/Agent提示词与工作流契约.md)，详见 [docs/测试与验证记录.md](docs/测试与验证记录.md)。
 
 **与老版本的行为差异**：
 1. 修复老版本遇到 `2026H1` 时 `int('2026H1')` 崩溃的问题；
@@ -152,6 +162,7 @@ pytest -q
 - 这是本地工具，不是多用户服务：没有账号体系，服务只绑定 `127.0.0.1`，请勿直接暴露到公网。工作区 AI 抽取质量取决于所配置模型；本地已验证 `Qwen4-35B-A3B-SC117-NVFP4` 可正确跨文件抽取示例工作区，但推理引擎未随安装包打包（需自行提供 OpenAI 兼容服务）。
 - PDF 片段解析依赖系统 `pdftotext`；没有该命令的环境会提示改用 TXT/CSV/XLSX 片段。
 - 工作区候选记录需人工确认；规则兜底只可靠处理结构化表格片段，复杂文字标注应配置 AI 或改用单表映射。
+- Windows 内置 llama.cpp 为 CPU 预编译版，加载大模型较慢且推理速度取决于 CPU；模型文件不随安装包分发，需要用户自行导入合法来源的 `.gguf`。该内置引擎目前仅在 Windows 构建中打包，Linux 绿色版未包含。
 - Windows exe 未做代码签名，SmartScreen/杀毒误报需要用户手动放行；企业内分发建议自签名或做代码签名。
 - Word 报告优先用 `python-docx` 生成；没装时自动切换到内置纯标准库 OOXML 生成器（已验证 Word/LibreOffice/pandoc 可打开），不会再出现「Word 报告未生成」。PPT 报告依赖 `python-pptx`；官方 Windows 构建已包含 `python-docx` 与 `python-pptx`。
 - 判分参考数据仅覆盖研究样本 35 家公司（2021–2026H1）；其他公司只能走自身多年迁徙/行业回退，或使用表内自带披露值对比。`data/判分参考_公司披露值.csv` 来自公开年报、随仓库公开用于对比，不是保密文件；A/B 隔离是代码契约而非操作系统隔离。严格盲测可用环境变量 `ECL_ANSWER_KEY` 指向仓库外文件。
@@ -175,7 +186,7 @@ pip install -r requirements.txt pyinstaller
 pyinstaller --noconfirm --clean ECL-Agent.spec
 python scripts/package.py
 # 产物：dist\ECL-Agent-windows-x64.zip
-# 安装包（需 Inno Setup 6）：ISCC.exe installer\ecl-agent.iss → dist\ECL-Agent-Setup-3.1.0.exe
+# 安装包（需 Inno Setup 6）：ISCC.exe installer\ecl-agent.iss → dist\ECL-Agent-Setup-3.2.0.exe
 ```
 
 本地 Linux 构建：

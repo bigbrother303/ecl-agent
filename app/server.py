@@ -28,7 +28,7 @@ from email.policy import default as email_default
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = '3.1.0'
+APP_VERSION = '3.2.0'
 IS_WIN = platform.system() == 'Windows'
 IS_MAC = platform.system() == 'Darwin'
 
@@ -66,6 +66,7 @@ for _p in (RES_DIR,):
         sys.path.insert(0, str(_p))
 
 from core import backtest as ecl_backtest  # noqa: E402
+from core import local_llm as ecl_local_llm  # noqa: E402
 from core import pipeline as ecl_pipeline  # noqa: E402
 from core import smart_ingest  # noqa: E402
 from core import workspace as ecl_workspace  # noqa: E402
@@ -636,6 +637,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._handle_workspace_extract_stream()
             if path == '/api/backtest':
                 return self._json({'ok': True, 'result': load_backtest_latest()})
+            if path == '/api/local-llm':
+                return self._json({'ok': True, **ecl_local_llm.status(WORK_DIR, RES_DIR)})
             if path == '/api/download':
                 name = (qs.get('name') or [''])[0]
                 p = (OUT_DIR / name).resolve()
@@ -658,6 +661,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if not self._origin_ok():
                 return self._json({'ok': False, 'error': '拒绝跨站请求（仅允许本机界面调用）'}, 403)
+            if path == '/api/models/import':
+                return self._handle_model_import()
+            if path == '/api/local-llm/start':
+                return self._handle_local_llm_start()
+            if path == '/api/local-llm/stop':
+                return self._handle_local_llm_stop()
             if path == '/api/workspace/upload':
                 return self._handle_workspace_upload()
             if path == '/api/workspace/extract':
@@ -749,6 +758,72 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({'ok': False, 'error': str(e)}, 500)
 
     # ---------- handlers ----------
+    def _handle_model_import(self):
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+        except Exception:  # noqa: BLE001
+            length = 0
+        if length <= 0:
+            return self._json({'ok': False, 'error': '模型文件为空或缺少 Content-Length'})
+        if length > 20 * 1024 * 1024 * 1024:
+            return self._json({'ok': False, 'error': '模型文件过大（上限 20GB）'})
+        raw_name = self.headers.get('X-Filename', '')
+        try:
+            filename = urllib.parse.unquote(raw_name)
+            target = ecl_local_llm.model_import_target(WORK_DIR, filename)
+        except Exception as e:  # noqa: BLE001
+            return self._json({'ok': False, 'error': str(e)})
+        tmp = target.with_name(target.name + '.part')
+        got = 0
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with open(tmp, 'wb') as f:
+                while got < length:
+                    chunk = self.rfile.read(min(1024 * 1024, length - got))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    got += len(chunk)
+            if got != length:
+                raise ValueError(f'上传中断：收到 {got}/{length} 字节')
+            os.replace(tmp, target)
+        except Exception as e:  # noqa: BLE001
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except Exception:  # noqa: BLE001
+                pass
+            return self._json({'ok': False, 'error': f'模型导入失败：{e}'})
+        st = ecl_local_llm.status(WORK_DIR, RES_DIR)
+        return self._json({'ok': True, 'model': target.name, 'size': got, 'status': st})
+
+    def _handle_local_llm_start(self):
+        body = self._read_json_body()
+        model = str(body.get('model') or '').strip()
+        if not model:
+            return self._json({'ok': False, 'error': '请选择或导入一个 .gguf 模型'})
+        try:
+            port = int(body['port']) if body.get('port') not in (None, '') else None
+        except Exception:  # noqa: BLE001
+            return self._json({'ok': False, 'error': '端口必须是整数'})
+        try:
+            ctx = int(body.get('ctx_size') or 4096)
+        except Exception:  # noqa: BLE001
+            ctx = 4096
+        try:
+            st = ecl_local_llm.start_model(WORK_DIR, RES_DIR, model, port=port, ctx_size=ctx,
+                                           settings_loader=load_settings, settings_saver=save_settings)
+        except Exception as e:  # noqa: BLE001
+            return self._json({'ok': False, 'error': str(e), 'status': ecl_local_llm.status(WORK_DIR, RES_DIR)})
+        return self._json({'ok': True, 'status': st, 'settings': public_settings()})
+
+    def _handle_local_llm_stop(self):
+        try:
+            st = ecl_local_llm.stop_model(WORK_DIR, RES_DIR, settings_loader=load_settings, settings_saver=save_settings)
+        except Exception as e:  # noqa: BLE001
+            return self._json({'ok': False, 'error': str(e), 'status': ecl_local_llm.status(WORK_DIR, RES_DIR)})
+        return self._json({'ok': True, 'status': st, 'settings': public_settings()})
+
     def _handle_workspace_upload(self):
         try:
             length = int(self.headers.get('Content-Length', '0'))
