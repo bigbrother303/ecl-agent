@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import threading
@@ -24,6 +25,7 @@ _STATE: dict = {
     'error': None, 'started_at': None, 'ctx_size': None,
 }
 _MODEL_NAME_RE = re.compile(r'^[^\\/:*?"<>|\x00-\x1f]+\.gguf$', re.I)
+START_TIMEOUT_SEC = 600
 
 
 def models_dir(work_dir: Path) -> Path:
@@ -194,6 +196,115 @@ def _restore_if_local(work_dir: Path, settings_loader=None, settings_saver=None)
         settings_saver(merged)
 
 
+def _terminate_process(proc, timeout: float = 8.0):
+    """终止本地模型进程；Windows 用 taskkill /T 杀进程树，POSIX 杀进程组/进程。"""
+    if proc is None or proc.poll() is not None:
+        return
+    if os.name == 'nt':
+        try:
+            subprocess.run(['taskkill', '/PID', str(proc.pid), '/T', '/F'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
+        except Exception:  # noqa: BLE001
+            try:
+                proc.terminate()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:  # noqa: BLE001
+            try:
+                proc.kill()
+                proc.wait(timeout=3)
+            except Exception:  # noqa: BLE001
+                pass
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except Exception:  # noqa: BLE001
+        try:
+            proc.terminate()
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        proc.wait(timeout=timeout)
+        return
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        proc.wait(timeout=3)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _pid_cmdline(pid: int) -> str:
+    if os.name == 'nt':
+        try:
+            out = subprocess.run(
+                ['powershell', '-NoProfile', '-Command',
+                 f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine"],
+                capture_output=True, text=True, timeout=8)
+            return (out.stdout or '').strip() if out.returncode == 0 else ''
+        except Exception:  # noqa: BLE001
+            return ''
+    try:
+        raw = Path(f'/proc/{int(pid)}/cmdline').read_bytes()
+        return raw.replace(b'\0', b' ').decode('utf-8', 'replace')
+    except Exception:  # noqa: BLE001
+        return ''
+
+
+def _pid_matches(pid: int, port, model: str, binary: str = '') -> bool:
+    """确认遗留 PID 仍是本管理器启动的 llama-server，避免 PID 复用误杀。"""
+    cmd = _pid_cmdline(pid)
+    if not cmd or '--port' not in cmd or str(port) not in cmd:
+        return False
+    low = cmd.lower()
+    if model and model.lower() not in low:
+        return False
+    if binary and Path(binary).name.lower() not in low:
+        return False
+    return 'llama' in low or (bool(binary) and Path(binary).name.lower() in low)
+
+
+def _pid_alive(pid: int) -> bool:
+    if os.name == 'nt':
+        return bool(_pid_cmdline(pid))
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def _kill_stale_pid(pid: int):
+    if os.name == 'nt':
+        try:
+            subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
+        except Exception:  # noqa: BLE001
+            pass
+        return
+    try:
+        os.kill(int(pid), signal.SIGTERM)
+    except OSError:
+        return
+    for _ in range(30):
+        if not _pid_alive(pid):
+            return
+        time.sleep(0.1)
+    try:
+        os.kill(int(pid), signal.SIGKILL)
+    except OSError:
+        pass
+
+
 def status(work_dir: Path, res_dir: Path) -> dict:
     with _LOCK:
         proc = _STATE.get('proc')
@@ -229,31 +340,45 @@ def status(work_dir: Path, res_dir: Path) -> dict:
 
 
 def _monitor(work_dir: Path, port: int, proc, settings_loader=None, settings_saver=None):
-    deadline = time.time() + 600
-    while time.time() < deadline:
-        if proc.poll() is not None:
+    deadline = time.time() + START_TIMEOUT_SEC
+    healthy = False
+    while True:
+        rc = proc.poll()
+        if rc is not None:
             with _LOCK:
-                if _STATE.get('proc') is proc:
+                current = _STATE.get('proc') is proc
+                if current:
                     _STATE['proc'] = None
                     _STATE['running'] = False
                     _STATE['starting'] = False
-                    _STATE['error'] = f'llama-server 启动失败（退出码 {proc.returncode}）'
-            _restore_if_local(work_dir, settings_loader, settings_saver)
-            _save_state_meta(work_dir, None)
+                    _STATE['error'] = (f'llama-server 异常退出（退出码 {rc}）' if healthy
+                                       else f'llama-server 启动失败（退出码 {rc}）')
+            if current:
+                _restore_if_local(work_dir, settings_loader, settings_saver)
+                _save_state_meta(work_dir, None)
             return
-        if _health_ok(port):
-            with _LOCK:
-                if _STATE.get('proc') is proc:
-                    _STATE['running'] = True
-                    _STATE['starting'] = False
-                    _STATE['error'] = None
-            return
+        if not healthy:
+            if time.time() >= deadline:
+                with _LOCK:
+                    current = _STATE.get('proc') is proc and bool(_STATE.get('starting'))
+                    if current:
+                        _STATE['proc'] = None
+                        _STATE['starting'] = False
+                        _STATE['running'] = False
+                        _STATE['error'] = 'llama-server 启动超时（10 分钟未就绪），已终止进程'
+                if current:
+                    _terminate_process(proc)
+                    _restore_if_local(work_dir, settings_loader, settings_saver)
+                    _save_state_meta(work_dir, None)
+                return
+            if _health_ok(port):
+                with _LOCK:
+                    if _STATE.get('proc') is proc:
+                        _STATE['running'] = True
+                        _STATE['starting'] = False
+                        _STATE['error'] = None
+                        healthy = True
         time.sleep(1.0)
-    with _LOCK:
-        if _STATE.get('proc') is proc and _STATE.get('starting'):
-            _STATE['starting'] = False
-            _STATE['error'] = 'llama-server 启动超时（10 分钟未就绪）'
-    _restore_if_local(work_dir, settings_loader, settings_saver)
 
 
 def start_model(work_dir: Path, res_dir: Path, model_name: str, port: int | None = None,
@@ -283,6 +408,8 @@ def start_model(work_dir: Path, res_dir: Path, model_name: str, port: int | None
                   'cwd': str(Path(base['binary']).parent)}
         if os.name == 'nt':
             kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        else:
+            kwargs['start_new_session'] = True
         prev = None
         try:
             if settings_loader is not None:
@@ -303,6 +430,7 @@ def start_model(work_dir: Path, res_dir: Path, model_name: str, port: int | None
                 'prev_settings': {'ai_base_url': prev.get('ai_base_url', ''), 'ai_model': prev.get('ai_model', ''),
                                   'had_key': had_key},
                 'port': use_port, 'model': model_name, 'base_url': f'http://127.0.0.1:{use_port}/v1',
+                'pid': proc.pid, 'binary': str(Path(base['binary'])),
             })
             new_settings = dict(prev)
             new_settings.update({'ai_base_url': f'http://127.0.0.1:{use_port}/v1', 'ai_model': alias})
@@ -318,14 +446,7 @@ def stop_model(work_dir: Path, res_dir: Path, settings_loader=None, settings_sav
     with _LOCK:
         proc = _STATE.get('proc')
         if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=8)
-            except Exception:  # noqa: BLE001
-                try:
-                    proc.kill()
-                except Exception:  # noqa: BLE001
-                    pass
+            _terminate_process(proc)
         _STATE.update({'proc': None, 'model': None, 'port': None, 'starting': False,
                        'running': False, 'error': None, 'ctx_size': None})
         _restore_if_local(work_dir, settings_loader, settings_saver)
@@ -334,11 +455,18 @@ def stop_model(work_dir: Path, res_dir: Path, settings_loader=None, settings_sav
 
 
 def recover_stale(work_dir: Path, settings_loader=None, settings_saver=None):
-    """应用启动时调用：如果上次异常退出遗留了本地模型状态且配置仍指向它，恢复原 AI 配置。"""
+    """应用启动时调用：清理上次异常退出遗留的 llama-server 孤儿进程，并恢复原 AI 配置。"""
     with _LOCK:
         if _STATE.get('proc') is not None and _STATE['proc'].poll() is None:
             return
         if state_file(work_dir).is_file():
+            saved = _load_saved(work_dir)
+            pid = saved.get('pid')
+            port = saved.get('port')
+            model = saved.get('model') or ''
+            binary = saved.get('binary') or ''
+            if isinstance(pid, int) and pid > 0 and port and _pid_matches(pid, port, model, binary):
+                _kill_stale_pid(pid)
             _restore_if_local(work_dir, settings_loader, settings_saver)
             _save_state_meta(work_dir, None)
 
@@ -348,13 +476,6 @@ def reset_state():
     with _LOCK:
         proc = _STATE.get('proc')
         if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=3)
-            except Exception:  # noqa: BLE001
-                try:
-                    proc.kill()
-                except Exception:  # noqa: BLE001
-                    pass
+            _terminate_process(proc, timeout=3.0)
         _STATE.update({'proc': None, 'model': None, 'port': None, 'starting': False, 'running': False,
                        'error': None, 'started_at': None, 'ctx_size': None})

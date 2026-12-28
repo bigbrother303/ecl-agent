@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import re
 import shutil
@@ -30,6 +31,8 @@ IMAGE_SUFFIXES = ('.png', '.jpg', '.jpeg', '.webp')
 IMAGE_MIME = {'.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp'}
 MAX_IMAGES = 8
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
+MAX_IMAGE_DIM = 1600
+MAX_TOTAL_IMAGE_BYTES = 16 * 1024 * 1024
 MAX_PDF_VISION_PAGES = 4
 AMOUNT_FIELDS = ['ar_total', 'age_1y', 'age_1_2y', 'age_2_3y', 'age_3_4y', 'age_4_5y', 'age_5py',
                  'age_3py_merged', 'actual_writeoff']
@@ -188,6 +191,30 @@ SYSTEM_PROMPT = """你是应收账款 ECL 证据抽取 Agent。用户会给你�
   "unresolved": [{"source_file": "某文件", "reason": "缺少账龄分档"}],
   "summary": "一句话说明本次抽取覆盖了哪些公司和缺失"
 }"""
+
+
+def _prepare_image(raw: bytes, suffix: str) -> tuple[bytes, str]:
+    """视觉通道发送前降采样：最长边不超过 MAX_IMAGE_DIM，照片重编码为 JPEG。"""
+    mime = IMAGE_MIME.get(suffix, 'image/png')
+    try:
+        from PIL import Image, ImageOps
+        im = Image.open(io.BytesIO(raw))
+        im.load()
+        im = ImageOps.exif_transpose(im)
+        w, h = im.size
+        if w <= MAX_IMAGE_DIM and h <= MAX_IMAGE_DIM and len(raw) <= 2 * 1024 * 1024:
+            return raw, mime
+        im.thumbnail((MAX_IMAGE_DIM, MAX_IMAGE_DIM), Image.Resampling.LANCZOS)
+        out = io.BytesIO()
+        if im.mode in ('RGBA', 'LA') or (im.mode == 'P' and 'transparency' in im.info):
+            im.save(out, 'PNG', optimize=True)
+            return out.getvalue(), 'image/png'
+        if im.mode != 'RGB':
+            im = im.convert('RGB')
+        im.save(out, 'JPEG', quality=85, optimize=True)
+        return out.getvalue(), 'image/jpeg'
+    except Exception:  # noqa: BLE001
+        return raw, mime
 
 
 def _render_pdf_images(path: Path, max_pages: int = MAX_PDF_VISION_PAGES) -> list[tuple[int, bytes]]:
@@ -604,6 +631,22 @@ def extract_workspace(docs: list[dict], doc_paths: dict[str, Path], settings: di
         try:
             payload_docs = []
             images = []
+            total_image_bytes = 0
+
+            def add_image(filename, label, raw, suffix):
+                nonlocal total_image_bytes
+                if len(images) >= MAX_IMAGES:
+                    return f'图像数量超过 {MAX_IMAGES} 张上限，未发送给模型'
+                prepared, mime = _prepare_image(raw, suffix)
+                if len(prepared) > MAX_IMAGE_BYTES:
+                    return f'单图超过 {MAX_IMAGE_BYTES // 1024 // 1024}MB 上限，未发送给模型'
+                if total_image_bytes + len(prepared) > MAX_TOTAL_IMAGE_BYTES:
+                    return f'图像总大小超过 {MAX_TOTAL_IMAGE_BYTES // 1024 // 1024}MB 上限，未发送给模型'
+                total_image_bytes += len(prepared)
+                images.append({'filename': filename, 'label': label, 'mime': mime,
+                               'b64': base64.b64encode(prepared).decode('ascii')})
+                return None
+
             for i, d in enumerate(docs, 1):
                 if d['display_name'] not in doc_paths:
                     continue
@@ -611,15 +654,11 @@ def extract_workspace(docs: list[dict], doc_paths: dict[str, Path], settings: di
                 emit('read_doc', current=i, total=len(docs),
                      message=f'读取文档 {i}/{len(docs)}：{d["display_name"]}')
                 if d.get('kind') == 'image':
-                    raw = pth.read_bytes()
-                    if len(images) < MAX_IMAGES:
-                        images.append({'filename': d['display_name'], 'label': d['display_name'],
-                                       'mime': IMAGE_MIME.get(d.get('suffix', ''), 'image/png'),
-                                       'b64': base64.b64encode(raw).decode('ascii')})
-                        payload_docs.append(doc_for_prompt(d, pth))
+                    err = add_image(d['display_name'], d['display_name'], pth.read_bytes(), d.get('suffix', ''))
+                    if err:
+                        unresolved.append({'source_file': d['display_name'], 'reason': err})
                     else:
-                        unresolved.append({'source_file': d['display_name'],
-                                           'reason': f'图像数量超过 {MAX_IMAGES} 张上限，未发送给模型'})
+                        payload_docs.append(doc_for_prompt(d, pth))
                     continue
                 if d.get('kind') == 'pdf' and d.get('scanned'):
                     emit('render_pdf', current=i, total=len(docs),
@@ -628,15 +667,15 @@ def extract_workspace(docs: list[dict], doc_paths: dict[str, Path], settings: di
                     if not pages:
                         unresolved.append({'source_file': d['display_name'], 'reason': '扫描 PDF 未能渲染出页面图像'})
                         continue
+                    added_any = False
                     for page_no, raw in pages:
-                        if len(images) >= MAX_IMAGES:
-                            unresolved.append({'source_file': d['display_name'],
-                                               'reason': f'PDF 渲染页数超过图像上限（{MAX_IMAGES} 张），其余页面未送入模型'})
+                        err = add_image(d['display_name'], f'{d["display_name"]} 第 {page_no} 页', raw, '.png')
+                        if err:
+                            unresolved.append({'source_file': d['display_name'], 'reason': err})
                             break
-                        images.append({'filename': d['display_name'],
-                                       'label': f'{d["display_name"]} 第 {page_no} 页',
-                                       'mime': 'image/png', 'b64': base64.b64encode(raw).decode('ascii')})
-                    payload_docs.append(doc_for_prompt(d, pth))
+                        added_any = True
+                    if added_any:
+                        payload_docs.append(doc_for_prompt(d, pth))
                     continue
                 payload_docs.append(doc_for_prompt(d, pth))
             model = settings.get('ai_model') or ''
@@ -648,7 +687,8 @@ def extract_workspace(docs: list[dict], doc_paths: dict[str, Path], settings: di
                 obj = _chat(settings, payload_docs)
             emit('ai_parse', message='AI 已返回候选结果，开始本地校验与合并…')
             raw_records = obj.get('records') if isinstance(obj.get('records'), list) else []
-            unresolved = obj.get('unresolved') if isinstance(obj.get('unresolved'), list) else []
+            ai_unresolved = obj.get('unresolved') if isinstance(obj.get('unresolved'), list) else []
+            unresolved = unresolved + [u for u in ai_unresolved if isinstance(u, dict)]
             summary = str(obj.get('summary') or '')
             mode = 'ai'
         except Exception as e:  # noqa: BLE001

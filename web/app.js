@@ -1613,7 +1613,7 @@
     $('#btDownloads').hidden = !dl.length;
     $('#btDownloads').innerHTML = dl.join('');
     $('#btNote').hidden = false;
-    $('#btNote').textContent = '说明：本页是当前实现口径的回测。前瞻因子已启用统计显著性门槛，当前样本上斜率不显著，因子回退 1.0，因此 M1=M0；历史研究文档中的 MAE −21.7% 来自未加门槛的旧前瞻因子口径，不与本页数字混用。';
+    $('#btNote').textContent = '说明：本页结果由当前仓库 core/backtest.py 按默认 2022–2025 样本计算（124 条匹配样本，M0 MAE 4.82pp，历史均值基准 11.94pp，行业均值基准 9.48pp）；前瞻因子 0/124 显著、全部回退 1.0，因此 M1=M0。未随仓库附脚本的旧研究数字不引用、不混用。';
     let yh = '<tr><th>年份</th><th>样本</th><th>匹配披露</th><th>M0 MAE(pp)</th><th>M1 MAE(pp)</th><th>历史均值 MAE(pp)</th><th>M0 vs 行业均值(pp)</th><th>收缩M0 MAE(pp)</th><th>稳健M1 MAE(pp)</th><th>M0−披露相关系数</th></tr>';
     (result.by_year || []).forEach((y) => {
       yh += `<tr><td>${esc(y.year)}</td><td>${y.n}</td><td>${y.matched}</td><td>${y.mae_m0 == null ? '—' : Number(y.mae_m0).toFixed(2)}</td><td>${y.mae_m1 == null ? '—' : Number(y.mae_m1).toFixed(2)}</td><td>${y.mae_hist == null ? '—' : Number(y.mae_hist).toFixed(2)}</td><td>${y.mae_industry == null ? '—' : Number(y.mae_industry).toFixed(2)}</td><td>${y.mae_m0_shrunk == null ? '—' : Number(y.mae_m0_shrunk).toFixed(2)}</td><td>${y.mae_robust_m1 == null ? '—' : Number(y.mae_robust_m1).toFixed(2)}</td><td>${y.corr_m0_disclosed == null ? '—' : Number(y.corr_m0_disclosed).toFixed(3)}</td></tr>`;

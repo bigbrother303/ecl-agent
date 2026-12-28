@@ -104,3 +104,50 @@ def test_advice_api_after_run(api_server, sample_template_copy):
     # 尚未运行任何结果时（新 fixture 不共享）不存在校验：此处已有结果，重复生成应该成功
     code, adv2 = http_json(base + '/api/advice/run', {})
     assert adv2['ok'] is True
+
+
+def test_rules_advice_matches_evidence_by_company():
+    """规则兜底必须只引用当前差异公司-年份的证据，不能挂 evidence[0] 的其他公司来源。"""
+    result = {
+        'errors': [],
+        'results': [
+            {'code': '000001', 'name': '甲公司', 'year': '2024', 'm0_rate': 0.25, 'm1_rate': 0.25,
+             'disclosed_rate': 0.10, 'diff_m0_vs_disclosed_pp': 15.0, 'diff_m1_vs_disclosed_pp': 15.0,
+             'forward_significant': False, 'forward_fallback': 'insufficient_years'},
+            {'code': '000002', 'name': '乙公司', 'year': '2024', 'm0_rate': 0.11, 'm1_rate': 0.11,
+             'disclosed_rate': 0.10, 'diff_m0_vs_disclosed_pp': 1.0, 'diff_m1_vs_disclosed_pp': 1.0,
+             'forward_significant': False, 'forward_fallback': 'not_significant'},
+        ],
+        'meta': {'evidence': [
+            {'code': '000002', 'name': '乙公司', 'year': '2024',
+             'sources': [{'file': '乙公司标注.txt', 'locator': '第3行', 'quote': '乙公司 11%'}]},
+            {'code': '000001', 'name': '甲公司', 'year': '2024',
+             'sources': [{'file': '甲公司标注.txt', 'locator': '第9行', 'quote': '甲公司 10%'}]},
+        ]},
+    }
+    ad = advice.generate_advice(result, {})
+    top = ad['findings'][0]
+    assert top['company'] == '甲公司'
+    assert top['evidence_refs'] == ['甲公司标注.txt / 第9行']
+    assert '甲公司标注.txt' in top['detail']
+    assert '乙公司标注.txt' not in top['detail']
+
+
+def test_rules_advice_no_evidence_ref_when_no_match():
+    result = {
+        'errors': [],
+        'results': [
+            {'code': '000001', 'name': '甲公司', 'year': '2024', 'm0_rate': 0.25, 'm1_rate': 0.25,
+             'disclosed_rate': 0.10, 'diff_m0_vs_disclosed_pp': 15.0, 'diff_m1_vs_disclosed_pp': 15.0,
+             'forward_significant': False, 'forward_fallback': 'insufficient_years'},
+        ],
+        'meta': {'evidence': [
+            {'code': '000999', 'name': '无关公司', 'year': '2024',
+             'sources': [{'file': '无关.txt', 'locator': '第1行', 'quote': '无关'}]},
+        ]},
+    }
+    ad = advice.generate_advice(result, {})
+    top = ad['findings'][0]
+    assert top['company'] == '甲公司'
+    assert top['evidence_refs'] == []
+    assert '无关.txt' not in top['detail']

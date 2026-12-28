@@ -159,3 +159,92 @@ def test_recover_stale_settings_restores_after_crash(tmp_path, monkeypatch):
     assert settings['ai_model'] == 'deepseek-chat'
     assert settings['ai_api_key'] == 'real-key'
     assert not (wd / 'models' / 'local_llm.json').exists()
+
+
+SLOW_SERVER = r'''#!/usr/bin/env python3
+import time
+time.sleep(60)
+'''
+
+
+def test_start_timeout_kills_process_and_restores_settings(tmp_path, monkeypatch):
+    ll.reset_state()
+    slow = tmp_path / 'slow_llama_server.py'
+    slow.write_text(SLOW_SERVER, encoding='utf-8')
+    slow.chmod(0o755)
+    monkeypatch.setenv('ECL_LLAMA_SERVER', str(slow))
+    monkeypatch.setattr(ll, 'START_TIMEOUT_SEC', 0.6)
+    wd = tmp_path / 'work'
+    res = tmp_path / 'res'
+    (wd / 'models').mkdir(parents=True, exist_ok=True)
+    (wd / 'models' / 'tiny.gguf').write_bytes(b'GGUF fake')
+    settings = {'ai_base_url': 'https://api.deepseek.com/v1', 'ai_api_key': 'real-key', 'ai_model': 'deepseek-chat'}
+
+    def loader():
+        return dict(settings)
+
+    def saver(s):
+        settings.clear()
+        settings.update(s)
+
+    try:
+        st = ll.start_model(wd, res, 'tiny.gguf', settings_loader=loader, settings_saver=saver, ctx_size=512)
+        pid = st['pid']
+        assert pid
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            st = ll.status(wd, res)
+            if not st['starting']:
+                break
+            time.sleep(0.15)
+        assert st['starting'] is False and st['running'] is False
+        assert '超时' in (st['error'] or '') and '已终止' in (st['error'] or '')
+        # 进程确实被终止，不是只改状态
+        for _ in range(30):
+            if not ll._pid_alive(pid):
+                break
+            time.sleep(0.1)
+        assert ll._pid_alive(pid) is False
+        assert settings['ai_base_url'] == 'https://api.deepseek.com/v1'
+        assert settings['ai_model'] == 'deepseek-chat'
+        assert not (wd / 'models' / 'local_llm.json').exists()
+    finally:
+        ll.reset_state()
+
+
+def test_recover_stale_kills_orphan_process(tmp_path, monkeypatch):
+    import subprocess, sys
+    ll.reset_state()
+    fake = _fake_bin(tmp_path, monkeypatch)
+    wd = tmp_path / 'work'
+    res = tmp_path / 'res'
+    (wd / 'models').mkdir(parents=True, exist_ok=True)
+    model = wd / 'models' / 'tiny.gguf'
+    model.write_bytes(b'GGUF fake')
+    port = ll._pick_port()
+    proc = subprocess.Popen([sys.executable, str(fake), '--port', str(port), '-m', str(model), '--alias', 'tiny'],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        deadline = time.time() + 8
+        while time.time() < deadline and not ll._health_ok(port):
+            time.sleep(0.1)
+        assert ll._health_ok(port)
+        meta = {
+            'prev_settings': {'ai_base_url': 'https://api.deepseek.com/v1', 'ai_model': 'deepseek-chat', 'had_key': True},
+            'port': port, 'model': 'tiny.gguf', 'base_url': f'http://127.0.0.1:{port}/v1',
+            'pid': proc.pid, 'binary': str(fake),
+        }
+        (wd / 'models' / 'local_llm.json').write_text(json.dumps(meta), encoding='utf-8')
+        settings = {'ai_base_url': f'http://127.0.0.1:{port}/v1', 'ai_model': 'tiny', 'ai_api_key': 'real-key'}
+        ll.recover_stale(wd, settings_loader=lambda: dict(settings), settings_saver=lambda s: settings.update(s))
+        proc.wait(timeout=6)
+        assert proc.poll() is not None
+        assert settings['ai_base_url'] == 'https://api.deepseek.com/v1'
+        assert settings['ai_model'] == 'deepseek-chat'
+        assert settings['ai_api_key'] == 'real-key'
+        assert not (wd / 'models' / 'local_llm.json').exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3)
+        ll.reset_state()

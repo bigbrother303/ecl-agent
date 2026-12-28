@@ -107,6 +107,29 @@ def build_context(result: dict) -> dict:
     return ctx
 
 
+def _find_evidence(ctx: dict, row: dict) -> dict | None:
+    """只返回与当前公司-年份匹配的证据记录，避免规则兜底把其他公司的引用挂到本行。"""
+    code = str(row.get('code') or '').strip()
+    year = str(row.get('year') or '').strip()
+    name = str(row.get('name') or '').strip()
+    evs = ctx.get('evidence') or []
+    for ev in evs:
+        if not isinstance(ev, dict):
+            continue
+        ev_code = str(ev.get('code') or '').strip()
+        ev_year = str(ev.get('year') or '').strip()
+        if code and ev_code and code == ev_code and (not year or not ev_year or year == ev_year):
+            return ev
+    for ev in evs:
+        if not isinstance(ev, dict):
+            continue
+        ev_name = str(ev.get('name') or '').strip()
+        ev_year = str(ev.get('year') or '').strip()
+        if name and ev_name and name == ev_name and (not year or not ev_year or year == ev_year):
+            return ev
+    return None
+
+
 def _rules_advice(ctx: dict) -> dict:
     stats = ctx['stats']
     rows = ctx['results_top']
@@ -119,18 +142,16 @@ def _rules_advice(ctx: dict) -> dict:
         d = top.get('diff_m0_vs_disclosed_pp')
         severity = 'high' if d is not None and abs(d) > 3.0 else 'medium'
         title = '盲算与披露值差异最大样本' if d is None or abs(d) <= 3.0 else '盲算与披露值差异超过 3pp'
-        quote = ''
-        if ctx.get('evidence'):
-            ev0 = ctx['evidence'][0]
-            srcs = ev0.get('sources') or []
-            if srcs:
-                quote = f"；来源：{srcs[0].get('file')} / {srcs[0].get('locator')}"
+        ev = _find_evidence(ctx, top)
+        srcs = (ev or {}).get('sources') or []
+        refs = [f"{s.get('file')} / {s.get('locator')}" for s in srcs[:2]]
+        quote = f"；来源：{refs[0]}" if refs else ''
         findings.append({
             'company': top.get('name') or top.get('code'), 'year': str(top.get('year')),
             'severity': severity, 'title': title,
             'detail': f"盲算 M0 为 {_pct(top.get('m0_rate'))}，披露值为 {_pct(top.get('disclosed_rate'))}，差异 {_pp(d)}；"
                       f"披露值来源标记为 {top.get('disclosed_source') or '未知'}{quote}。",
-            'evidence_refs': [f"{s.get('file')} / {s.get('locator')}" for s in ((ctx.get('evidence') or [{}])[0].get('sources') or [])[:2]],
+            'evidence_refs': refs,
         })
         high = [r for r in matched if r.get('diff_m0_vs_disclosed_pp') is not None and abs(r['diff_m0_vs_disclosed_pp']) > 3.0]
         if high:

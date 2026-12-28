@@ -382,3 +382,41 @@ def test_workspace_upload_accepts_images_api(api_server, tmp_path):
     j = json.loads(resp.decode('utf-8'))
     assert j['ok'] is True and j['docs'][0]['kind'] == 'image'
     assert j['docs'][0]['display_name'] == '标注截图.png'
+
+
+def test_vision_image_downsampling_and_total_cap(tmp_path, monkeypatch):
+    import io as _io
+    from PIL import Image
+
+    # 大图降采样：最长边不超过 1600，非透明图转 JPEG
+    big = Image.new('RGB', (2400, 1200), (120, 130, 140))
+    buf = _io.BytesIO()
+    big.save(buf, 'PNG')
+    prepared, mime = ws._prepare_image(buf.getvalue(), '.png')
+    assert mime == 'image/jpeg'
+    out = Image.open(_io.BytesIO(prepared))
+    assert max(out.size) <= ws.MAX_IMAGE_DIM
+
+    # 透明图保持 PNG；小图（<=1600 且 <=2MB）不重编码
+    tiny_prepared, tiny_mime = ws._prepare_image(TINY_PNG, '.png')
+    assert tiny_mime == 'image/png' and tiny_prepared == TINY_PNG
+
+    # 总像素字节上限：第二张图超出总额度时跳过并写入未解决项
+    docs, paths = [], {}
+    for name in ('a.png', 'b.png'):
+        f = tmp_path / name
+        f.write_bytes(TINY_PNG)
+        docs.append(ws.read_document(f, name))
+        paths[name] = f
+    captured = {}
+
+    def fake_chat(settings, docs_payload, images=None):
+        captured['images'] = images or []
+        return {'records': [], 'unresolved': [], 'summary': 'cap test'}
+
+    monkeypatch.setattr(ws, 'MAX_TOTAL_IMAGE_BYTES', len(TINY_PNG))
+    monkeypatch.setattr(ws, '_chat', fake_chat)
+    settings = {'ai_base_url': 'http://mock/v1', 'ai_api_key': 'k', 'ai_model': 'vision'}
+    res = ws.extract_workspace(docs, paths, settings)
+    assert len(captured['images']) == 1
+    assert any('总大小' in u.get('reason', '') for u in res['unresolved'])
