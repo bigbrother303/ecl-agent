@@ -1,9 +1,8 @@
 :root{
-  --bg:#f6f6f7; --bg2:#ffffff; --panel:#ffffff; --panel2:#fafafa;
+  --bg:#f6f6f7;
   --line:#e4e4e7; --line-strong:#c9c9cf;
-  --text:#111113; --muted:#5b5f66; --dim:#858992;
-  --accent:#111113; --accent-soft:#f1f1f2;
-  --green:#18181b; --amber:#3f3f46; --red:#111113; --cyan:#18181b; --sky:#18181b; --indigo:#18181b; --violet:#18181b; --pink:#18181b;
+  --text:#111113; --muted:#5b5f66; --dim:#6b7078;
+  --accent-soft:#f1f1f2;
   --radius:12px; --shadow:0 1px 2px rgba(0,0,0,.03), 0 10px 28px rgba(0,0,0,.045);
   --font:"Inter","PingFang SC","Microsoft YaHei","Segoe UI",system-ui,sans-serif;
   --mono:"JetBrains Mono","SFMono-Regular",Consolas,monospace;

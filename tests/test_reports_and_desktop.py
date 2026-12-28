@@ -106,3 +106,28 @@ def test_docx_stdlib_fallback_writes_valid_ooxml(tmp_path):
         xml = zf.read('word/document.xml').decode('utf-8')
         ET.fromstring(xml)
         assert '测试公司' in xml and '差异超阈值' in xml and '—' in xml
+
+
+def test_report_failure_is_written_to_log(tmp_path, monkeypatch):
+    import sys
+    import zipfile
+    from conftest import save_xlsx
+    rows = [
+        ['股票代码', '公司名称', '年份', '应收账款合计', '1年以内', '1-2年', '2-3年', '3-4年', '4-5年', '5年以上'],
+        ['000157', '中联重科', 2024, 1000, 600, 200, 100, 50, 30, 20],
+    ]
+    p = save_xlsx(tmp_path / 'r.xlsx', rows)
+    res = pipeline.run_pipeline(p, out_dir=tmp_path / 'o', base=ROOT)
+    # 强制 Word / PPT 两条生成路径都失败
+    monkeypatch.setitem(sys.modules, 'docx', None)
+    monkeypatch.setitem(sys.modules, 'pptx', None)
+    def boom(*a, **k):
+        raise OSError('simulated disk full')
+    monkeypatch.setattr(report_gen, '_write_docx_stdlib', boom)
+    outs = report_gen.generate_reports(res['results'], res['errors'], tmp_path / 'out', '20260101_000003')
+    assert outs['docx'] is None and outs['pptx'] is None
+    log = tmp_path / 'logs' / 'server.log'
+    assert log.is_file()
+    text = log.read_text(encoding='utf-8')
+    assert 'Word 报告生成失败' in text and 'simulated disk full' in text
+    assert 'PPT 报告生成失败' in text

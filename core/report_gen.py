@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import traceback
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -30,6 +31,17 @@ def _fmt_row(r: dict) -> dict:
         '次年实际核销(千元)': r['actual_writeoff'],
         '披露出处页码': r['disclosed_page'],
     }
+
+
+def _log_report_failure(out_dir: Path, kind: str, detail: str) -> None:
+    """把报告生成异常写入与 server.log 同位置的日志，供界面警告引用。"""
+    try:
+        log_dir = Path(out_dir).resolve().parent / 'logs'
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with open(log_dir / 'server.log', 'a', encoding='utf-8') as f:
+            f.write(f'[{datetime.now():%Y-%m-%d %H:%M:%S}] {kind} 报告生成失败：\n{detail}\n')
+    except Exception:
+        pass
 
 
 def _docx_text(text) -> str:
@@ -249,6 +261,7 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
         try:
             _write_docx_stdlib(results, orders, docx_path)
         except Exception:
+            _log_report_failure(out_dir, 'Word', traceback.format_exc())
             docx_path = None
 
     # PPT
@@ -285,6 +298,7 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
             tf.add_paragraph().text = s
         prs.save(pptx_path)
     except Exception:
+        _log_report_failure(out_dir, 'PPT', traceback.format_exc())
         pptx_path = None
 
     return {'excel': str(xlsx_path), 'markdown': str(md_path),
