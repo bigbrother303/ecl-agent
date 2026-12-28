@@ -28,7 +28,7 @@ from email.policy import default as email_default
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = '2.1.0'
+APP_VERSION = '3.0.0'
 IS_WIN = platform.system() == 'Windows'
 IS_MAC = platform.system() == 'Darwin'
 
@@ -65,8 +65,10 @@ for _p in (RES_DIR,):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from core import backtest as ecl_backtest  # noqa: E402
 from core import pipeline as ecl_pipeline  # noqa: E402
 from core import smart_ingest  # noqa: E402
+from core import workspace as ecl_workspace  # noqa: E402
 
 OUT_DIR = WORK_DIR / 'outputs'
 UPLOAD_DIR = OUT_DIR / 'uploads'
@@ -85,6 +87,8 @@ DEFAULT_SETTINGS = {
 JOBS: dict[str, dict] = {}
 JOBS_LOCK = threading.Lock()
 HISTORY_LOCK = threading.Lock()
+WORKSPACE_LOCK = threading.Lock()
+SAMPLE_DIR = DATA_DIR / 'workspace_samples'
 
 
 # ---------------------------------------------------------------------------
@@ -191,6 +195,157 @@ def append_history(rec: dict):
             HISTORY_FILE.write_text(json.dumps(hist, ensure_ascii=False, indent=1), encoding='utf-8')
         except Exception:  # noqa: BLE001
             pass
+
+
+def _workspace_dirs() -> tuple[Path, Path]:
+    ws_dir = OUT_DIR / 'workspace'
+    docs_dir = UPLOAD_DIR / 'workspace'
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    return ws_dir, docs_dir
+
+
+def _empty_workspace() -> dict:
+    return {'docs': [], 'records': [], 'unresolved': [], 'mode': None, 'ai_error': None,
+            'summary': '', 'updated_at': None}
+
+
+def load_workspace() -> dict:
+    ws_dir, _ = _workspace_dirs()
+    f = ws_dir / 'workspace.json'
+    try:
+        if f.exists():
+            data = json.loads(f.read_text(encoding='utf-8'))
+            if isinstance(data, dict) and isinstance(data.get('docs'), list) and isinstance(data.get('records'), list):
+                state = _empty_workspace()
+                state.update(data)
+                return state
+    except Exception:  # noqa: BLE001
+        pass
+    return _empty_workspace()
+
+
+def save_workspace(state: dict):
+    ws_dir, _ = _workspace_dirs()
+    state['updated_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
+    (ws_dir / 'workspace.json').write_text(json.dumps(sanitize(state), ensure_ascii=False, indent=1), encoding='utf-8')
+
+
+def _doc_paths(state: dict) -> dict[str, Path]:
+    _, docs_dir = _workspace_dirs()
+    out = {}
+    for d in state.get('docs', []):
+        if d.get('stored'):
+            out[d['display_name']] = docs_dir / d['stored']
+    return out
+
+
+def _public_doc(d: dict) -> dict:
+    keys = ['file_id', 'display_name', 'suffix', 'kind', 'size', 'sha256', 'uploaded_at', 'truncated']
+    return {k: d.get(k) for k in keys}
+
+
+def workspace_payload(state: dict) -> dict:
+    docs = state.get('docs', [])
+    records = state.get('records', [])
+    unresolved = state.get('unresolved', [])
+    return {
+        'ok': True,
+        'docs': [_public_doc(d) for d in docs],
+        'records': records,
+        'unresolved': unresolved,
+        'mode': state.get('mode'),
+        'ai_error': state.get('ai_error'),
+        'summary': state.get('summary') or '',
+        'summary_counts': ecl_workspace.ledger_summary(docs, records, unresolved),
+        'updated_at': state.get('updated_at'),
+    }
+
+
+def _unique_name(name: str, existing: set[str]) -> str:
+    stem, suffix = Path(name).stem, Path(name).suffix
+    cand = name
+    n = 2
+    while cand in existing:
+        cand = f'{stem} ({n}){suffix}'
+        n += 1
+    return cand
+
+
+def _store_workspace_file(filename: str, data: bytes, existing_names: set[str]) -> dict:
+    name = safe_name(filename)
+    suffix = Path(name).suffix.lower()
+    if suffix not in ecl_workspace.ALLOWED_SUFFIXES:
+        raise ValueError('不支持的文件类型：' + (suffix or name))
+    if not data:
+        raise ValueError('文件为空：' + name)
+    if len(data) > 30 * 1024 * 1024:
+        raise ValueError('单个文件超过 30MB：' + name)
+    _, docs_dir = _workspace_dirs()
+    display = _unique_name(name, existing_names)
+    stored = f'{uuid.uuid4().hex[:8]}_{display}'
+    stored_path = docs_dir / stored
+    stored_path.write_bytes(data)
+    doc = ecl_workspace.read_document(stored_path, display_name=display)
+    doc['stored'] = stored
+    doc.pop('sheets', None)
+    doc.pop('text', None)
+    return doc
+
+
+def _backtest_files() -> tuple[Path, Path]:
+    out = OUT_DIR / 'backtests'
+    out.mkdir(parents=True, exist_ok=True)
+    return OUT_DIR / 'backtest_latest.json', out
+
+
+def load_backtest_latest():
+    latest, _ = _backtest_files()
+    try:
+        if latest.exists():
+            return json.loads(latest.read_text(encoding='utf-8'))
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def prepare_workspace_job(state: dict) -> dict:
+    df = ecl_workspace.records_to_df(state.get('records', []))
+    job_id = uuid.uuid4().hex[:12]
+    cols = list(df.columns)
+    has_six = all(c in cols for c in ecl_pipeline.AGE_COLS) and df[[c for c in ecl_pipeline.AGE_COLS if c in cols]].notna().any().any()
+    has_merged = all(c in cols for c in ['age_1y', 'age_1_2y', 'age_2_3y', 'age_3py_merged'])
+    info = {
+        'sheet': '证据底稿', 'header_row': 1, 'unit': '千元', 'rate_unit': 'auto',
+        'default_year': None, 'header_labels': cols, 'columns': {},
+        'n_rows': int(len(df)), 'skipped_rows': 0,
+        'warnings': [f'来自证据工作区：{len(df)} 条已确认记录；AI 抽取结果已人工确认，数值由本地代码校验'],
+    }
+    diag = {
+        'ready': True, 'missing': [], 'has_six': bool(has_six), 'has_merged': bool(has_merged),
+        'row_count': int(len(df)),
+        'fields_found': [k for k in [f[0] for f in smart_ingest.ALL_FIELDS] if k in cols],
+        'warnings': info['warnings'],
+    }
+    res = {
+        'df': df, 'file_name': f'证据工作区（{len(df)} 条已确认记录）',
+        'mapping': {'sheet': '证据底稿', 'header_row': 1, 'unit': '千元', 'rate_unit': 'auto',
+                    'default_year': None, 'columns': {}, 'source': 'workspace',
+                    'unit_guessed': False, 'confidence': None,
+                    'notes': '来自证据工作区已确认底稿', 'skip_row_patterns': []},
+        'info': info, 'diagnosis': diag,
+        'preview': smart_ingest.preview_records(df),
+        'profiles': [], 'mode': 'workspace', 'ai_error': None,
+        'prefer_input': True,
+    }
+    payload = ingest_to_payload(job_id, res)
+    with JOBS_LOCK:
+        JOBS[job_id] = {'id': job_id, 'path': OUT_DIR / 'workspace.json', 'result': res,
+                        'created': time.time(), 'running': False}
+        if len(JOBS) > 20:
+            for old in sorted(JOBS.values(), key=lambda j: j['created'])[:-20]:
+                JOBS.pop(old['id'], None)
+    return payload
 
 
 def log_error(msg: str):
@@ -315,7 +470,8 @@ def run_job_worker(job: dict, q: 'queue.Queue'):
         }
         q.put({'stage': 'run', 'status': 'running', 'message': f'开始运行：{res["file_name"]}'})
         out = ecl_pipeline.run_pipeline(job['path'], out_dir=OUT_DIR, base=RES_DIR,
-                                        progress=cb, prepared_df=df, meta=meta)
+                                        progress=cb, prepared_df=df, meta=meta,
+                                        prefer_input=bool(res.get('prefer_input', False)))
         outputs = {k: (Path(v).name if v else None) for k, v in out['outputs'].items()}
         meta['warnings'] = warnings
         if out['n_valid'] > 0 and len(out['results']) < out['n_valid']:
@@ -445,7 +601,10 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
         try:
-            if not self._origin_ok():
+            # 顶层页面导航允许（浏览器新标签页也可能带 Sec-Fetch-Site: cross-site）；
+            # 跨站的子资源/脚本请求则拒绝，配合 Host 校验防 DNS rebinding。
+            cross_site = self.headers.get('Sec-Fetch-Site', '').lower() == 'cross-site'
+            if not self._host_ok() or (cross_site and self.headers.get('Sec-Fetch-Mode', '').lower() != 'navigate'):
                 return self._json({'ok': False, 'error': '仅允许本机界面访问'}, 403)
             if path in ('/', '/index.html'):
                 return self._serve_file(WEB_DIR / 'index.html')
@@ -467,6 +626,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({'ok': True, 'settings': public_settings()})
             if path == '/api/history':
                 return self._json({'ok': True, 'history': load_history()})
+            if path == '/api/workspace':
+                return self._json(workspace_payload(load_workspace()))
+            if path == '/api/backtest':
+                return self._json({'ok': True, 'result': load_backtest_latest()})
             if path == '/api/download':
                 name = (qs.get('name') or [''])[0]
                 p = (OUT_DIR / name).resolve()
@@ -489,6 +652,20 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if not self._origin_ok():
                 return self._json({'ok': False, 'error': '拒绝跨站请求（仅允许本机界面调用）'}, 403)
+            if path == '/api/workspace/upload':
+                return self._handle_workspace_upload()
+            if path == '/api/workspace/extract':
+                return self._handle_workspace_extract()
+            if path == '/api/workspace/confirm':
+                return self._handle_workspace_confirm()
+            if path == '/api/workspace/run':
+                return self._handle_workspace_run()
+            if path == '/api/workspace/clear':
+                return self._handle_workspace_clear()
+            if path == '/api/workspace/sample':
+                return self._handle_workspace_sample()
+            if path == '/api/backtest/run':
+                return self._handle_backtest_run()
             if path == '/api/upload':
                 return self._handle_upload()
             if path == '/api/sample':
@@ -562,6 +739,140 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({'ok': False, 'error': str(e)}, 500)
 
     # ---------- handlers ----------
+    def _handle_workspace_upload(self):
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+        except Exception:  # noqa: BLE001
+            length = 0
+        if length <= 0:
+            return self._json({'ok': False, 'error': '没有收到文件内容'})
+        if length > 120 * 1024 * 1024:
+            return self._json({'ok': False, 'error': '文件总大小过大（上限 120MB）'})
+        ctype = self.headers.get('Content-Type', '')
+        body = self.rfile.read(length)
+        msg = BytesParser(policy=email_default).parsebytes(
+            f'Content-Type: {ctype}\r\nMIME-Version: 1.0\r\n\r\n'.encode('utf-8') + body)
+        parts = [p for p in msg.iter_parts() if p.get_filename()]
+        if not parts:
+            return self._json({'ok': False, 'error': '未找到上传文件字段'})
+        with WORKSPACE_LOCK:
+            state = load_workspace()
+            names = {d['display_name'] for d in state.get('docs', [])}
+            added, errors = [], []
+            for part in parts:
+                fname = part.get_filename()
+                data = part.get_payload(decode=True) or b''
+                try:
+                    doc = _store_workspace_file(fname, data, names)
+                    state['docs'].append(doc)
+                    names.add(doc['display_name'])
+                    added.append(_public_doc(doc))
+                except Exception as e:  # noqa: BLE001
+                    errors.append(f'{safe_name(fname)}：{e}')
+            save_workspace(state)
+            payload = workspace_payload(state)
+        payload['added'] = added
+        payload['errors'] = errors
+        return self._json(payload)
+
+    def _handle_workspace_extract(self):
+        with WORKSPACE_LOCK:
+            state = load_workspace()
+        if not state.get('docs'):
+            return self._json({'ok': False, 'error': '工作区还没有文件，请先上传表格片段、文字标注或 PDF'})
+        docs_paths = _doc_paths(state)
+        try:
+            res = ecl_workspace.extract_workspace(state['docs'], docs_paths, load_settings())
+        except Exception as e:  # noqa: BLE001
+            log_error('workspace extract error:\n' + traceback.format_exc())
+            return self._json({'ok': False, 'error': f'证据抽取失败：{e}'})
+        with WORKSPACE_LOCK:
+            state = load_workspace()
+            state['records'] = res.get('records', [])
+            state['unresolved'] = res.get('unresolved', [])
+            state['mode'] = res.get('mode')
+            state['ai_error'] = res.get('ai_error')
+            state['summary'] = res.get('summary') or ''
+            save_workspace(state)
+            payload = workspace_payload(state)
+        return self._json(payload)
+
+    def _handle_workspace_confirm(self):
+        body = self._read_json_body()
+        with WORKSPACE_LOCK:
+            state = load_workspace()
+            ids = set(body.get('ids') or []) if isinstance(body.get('ids'), list) else set()
+            confirm = body.get('confirmed', True) is not False
+            target_all = bool(body.get('all'))
+            changed = 0
+            for rec in state.get('records', []):
+                if not (target_all or rec.get('id') in ids):
+                    continue
+                if confirm and rec.get('status') != 'ready':
+                    continue
+                rec['confirmed'] = bool(confirm)
+                changed += 1
+            save_workspace(state)
+            payload = workspace_payload(state)
+        payload['changed'] = changed
+        return self._json(payload)
+
+    def _handle_workspace_run(self):
+        with WORKSPACE_LOCK:
+            state = load_workspace()
+        try:
+            payload = prepare_workspace_job(state)
+        except Exception as e:  # noqa: BLE001
+            return self._json({'ok': False, 'error': str(e)})
+        return self._json(payload)
+
+    def _handle_workspace_clear(self):
+        with WORKSPACE_LOCK:
+            state = _empty_workspace()
+            save_workspace(state)
+            payload = workspace_payload(state)
+        return self._json(payload)
+
+    def _handle_workspace_sample(self):
+        files = sorted(SAMPLE_DIR.glob('*')) if SAMPLE_DIR.is_dir() else []
+        if not files:
+            return self._json({'ok': False, 'error': '没有找到示例工作区文件'})
+        with WORKSPACE_LOCK:
+            state = _empty_workspace()
+            names: set[str] = set()
+            errors = []
+            for f in files:
+                if not f.is_file():
+                    continue
+                try:
+                    doc = _store_workspace_file(f.name, f.read_bytes(), names)
+                    state['docs'].append(doc)
+                    names.add(doc['display_name'])
+                except Exception as e:  # noqa: BLE001
+                    errors.append(f'{f.name}：{e}')
+            if not state['docs']:
+                return self._json({'ok': False, 'error': '示例工作区载入失败：' + '；'.join(errors)})
+            save_workspace(state)
+            payload = workspace_payload(state)
+        payload['errors'] = errors
+        return self._json(payload)
+
+    def _handle_backtest_run(self):
+        body = self._read_json_body()
+        try:
+            start = int(body.get('start_year') or ecl_backtest.DEFAULT_START)
+            end = int(body.get('end_year') or ecl_backtest.DEFAULT_END)
+            if not (2021 <= start <= end <= 2026):
+                return self._json({'ok': False, 'error': '年份范围应为 2021–2026 且 start <= end'})
+            res = ecl_backtest.run_backtest(RES_DIR, start, end)
+            latest, archive = _backtest_files()
+            latest.write_text(jdumps(res), encoding='utf-8')
+            (archive / f'backtest_{res["timestamp"]}.json').write_text(jdumps(res), encoding='utf-8')
+            return self._json({'ok': True, 'result': res})
+        except Exception as e:  # noqa: BLE001
+            log_error('backtest error:\n' + traceback.format_exc())
+            return self._json({'ok': False, 'error': f'回测运行失败：{e}'})
+
     def _handle_upload(self):
         try:
             length = int(self.headers.get('Content-Length', '0'))

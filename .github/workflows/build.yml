@@ -54,12 +54,12 @@ jobs:
         shell: pwsh
         run: |
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\ecl-agent.iss
-          Get-Item dist\ECL-Agent-Setup-2.1.0.exe | Select-Object Name,Length
+          Get-Item dist\ECL-Agent-Setup-3.0.0.exe | Select-Object Name,Length
       - name: Smoke test installer (silent)
         shell: pwsh
         run: |
           $dir = Join-Path $env:RUNNER_TEMP "ECLInstalled"
-          $p = Start-Process -FilePath "dist\ECL-Agent-Setup-2.1.0.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=`"$dir`"" -Wait -PassThru
+          $p = Start-Process -FilePath "dist\ECL-Agent-Setup-3.0.0.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=`"$dir`"" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "installer failed: $($p.ExitCode)" }
           if (-not (Test-Path (Join-Path $dir "ECL计量Agent.exe"))) { throw "installed exe missing" }
           Write-Host "installer smoke test ok: $dir"
@@ -80,7 +80,7 @@ jobs:
           name: ECL-Agent-windows-x64
           path: |
             dist/ECL-Agent-windows-x64.zip
-            dist/ECL-Agent-Setup-2.1.0.exe
+            dist/ECL-Agent-Setup-3.0.0.exe
           if-no-files-found: error
 
   build-linux:
@@ -143,7 +143,7 @@ jobs:
           ls -lh release-assets
           gh release create "${{ github.ref_name }}" \
             release-assets/ECL-Agent-windows-x64.zip \
-            release-assets/ECL-Agent-Setup-2.1.0.exe \
+            release-assets/ECL-Agent-Setup-3.0.0.exe \
             release-assets/ECL-Agent-linux-x64.tar.gz \
             --title "ECL 计量 Agent ${{ github.ref_name }}" \
             --generate-notes

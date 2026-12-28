@@ -31,6 +31,7 @@
     meta: null, settings: { ai_base_url: '', ai_model: '', ai_api_key_set: false },
     ingest: null, mapping: null, activeNode: null, es: null, running: false,
     nodeEvents: {}, results: null, edgeState: {}, ctx: null,
+    ws: null, backtest: null,
   };
 
   // ---------- 基础 ----------
@@ -65,15 +66,20 @@
   }
 
   function showView(name) {
-    ['upload', 'prepare', 'workbench'].forEach((v) => {
-      $('#view' + v[0].toUpperCase() + v.slice(1)).hidden = (v !== name);
+    ['workspace', 'upload', 'prepare', 'workbench', 'backtest'].forEach((v) => {
+      const el = $('#view' + v[0].toUpperCase() + v.slice(1));
+      if (el) el.hidden = (v !== name);
     });
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    const activeTab = name === 'backtest' ? 'backtest'
+      : (name === 'workspace' || (name === 'workbench' && S.ingest && S.ingest.mode === 'workspace')) ? 'workspace' : 'upload';
+    $$('.nav-tab').forEach((b) => b.classList.toggle('active', b.dataset.view === activeTab));
+    window.scrollTo({ top: 0, behavior: 'auto' });
   }
 
   // ---------- 初始化 ----------
   async function init() {
     bindEvents();
+    bindWorkspaceEvents();
     if (window.ResizeObserver) {
       const ro = new ResizeObserver(() => {
         if (!$('#viewWorkbench').hidden) requestAnimationFrame(layoutCanvas);
@@ -88,6 +94,8 @@
       toast('连接本地服务失败：' + e.message, 'err');
     }
     updateAiPill();
+    showView('workspace');
+    try { await loadWorkspace(); } catch (e) { /* keep empty workspace usable */ }
   }
 
   function hasAI() {
@@ -98,7 +106,7 @@
     const pill = $('#aiPill');
     const on = hasAI();
     pill.classList.toggle('on', on);
-    $('#aiPillText').textContent = on ? `AI 识表：${S.settings.ai_model}` : 'AI 识表：未配置（点击设置）';
+    $('#aiPillText').textContent = on ? `AI 分析：${S.settings.ai_model}` : 'AI：未配置（点击设置）';
   }
 
   function bindEvents() {
@@ -114,7 +122,7 @@
     $('#btnBackUpload').addEventListener('click', () => showView('upload'));
     $('#btnBackPrepare').addEventListener('click', () => {
       closeStream();
-      showView('prepare');
+      if (S.ingest && S.ingest.mode === 'workspace') showView('workspace'); else showView('prepare');
     });
     $('#btnRemap').addEventListener('click', remap);
     $('#btnRun').addEventListener('click', startRun);
@@ -138,7 +146,7 @@
 
     $('#btnOpenFolder').addEventListener('click', openFolder);
     $('#btnOpenFolderTop').addEventListener('click', openFolder);
-    $('#btnAgain').addEventListener('click', () => { closeStream(); showView('upload'); });
+    $('#btnAgain').addEventListener('click', () => { closeStream(); showView((S.ingest && S.ingest.mode === 'workspace') ? 'workspace' : 'upload'); });
 
     $('#drawerClose').addEventListener('click', closeDrawer);
     $$('.node').forEach((n) => n.addEventListener('click', () => openDrawer(n.dataset.node)));
@@ -180,6 +188,7 @@
     S.ingest = res;
     S.mapping = JSON.parse(JSON.stringify(res.mapping || {}));
     S.mapping.columns = S.mapping.columns || {};
+    $('#btnBackPrepare').textContent = '← 返回映射';
     renderPrepare();
     showView('prepare');
   }
@@ -409,7 +418,7 @@
     body('reports').innerHTML = '<div class="node-idle">等待判卷结果</div>';
 
     // 输入节点内容
-    const modeLabel = S.ingest.mode === 'ai' ? 'AI 语义识表' : S.ingest.mode === 'manual' ? '手动映射' : '规则识表';
+    const modeLabel = S.ingest.mode === 'ai' ? 'AI 语义识表' : S.ingest.mode === 'manual' ? '手动映射' : S.ingest.mode === 'workspace' ? '证据工作区' : '规则识表';
     const fname = S.ingest.file_name || '文件';
     body('input').innerHTML = `
       <div class="node-line"><b title="${esc(fname)}">${esc(fname.length > 16 ? fname.slice(0, 15) + '…' : fname)}</b></div>
@@ -966,7 +975,7 @@
     html += `<div class="table-wrap"><table><tr><th>公司</th><th>年份</th><th>M0</th><th>M1</th><th>公司披露</th><th>M0−披露 pp</th><th>行业平均</th><th>次年核销</th></tr>`;
     rs.forEach((r) => {
       const d = r.diff_m0_vs_disclosed_pp;
-      html += `<tr><td>${esc(r.name)}</td><td>${esc(r.year)}</td><td>${pct(r.m0_rate)}</td><td>${pct(r.m1_rate)}</td><td>${pct(r.disclosed_rate)}${r.disclosed_source === 'input' ? ' <span class="drawer-pill">表内自带</span>' : ''}</td><td>${d == null ? '—' : pp(d)}</td><td>${pct(r.industry_avg_rate)}</td><td>${r.actual_writeoff == null ? '—' : num(r.actual_writeoff, 2)}</td></tr>`;
+      html += `<tr><td>${esc(r.name)}</td><td>${esc(r.year)}</td><td>${pct(r.m0_rate)}</td><td>${pct(r.m1_rate)}</td><td>${pct(r.disclosed_rate)}${r.disclosed_source === 'input' ? ' <span class="drawer-pill">输入提供</span>' : ''}</td><td>${d == null ? '—' : pp(d)}</td><td>${pct(r.industry_avg_rate)}</td><td>${r.actual_writeoff == null ? '—' : num(r.actual_writeoff, 2)}</td></tr>`;
     });
     html += '</table></div>';
     html += `<h4>口径说明</h4><ul>
@@ -1092,6 +1101,234 @@
       const res = await api('/api/open-folder', { method: 'POST' });
       if (res.ok) toast('已打开输出文件夹'); else toast(res.error || '打开失败', 'err');
     } catch (e) { toast('打开失败：' + e.message, 'err'); }
+  }
+
+  // ---------- 证据工作区 / 回测实验室 ----------
+  function fmtBytes(n) {
+    if (n === null || n === undefined) return '';
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    return (n / 1024 / 1024).toFixed(2) + ' MB';
+  }
+
+  function bindWorkspaceEvents() {
+    $$('.nav-tab').forEach((b) => b.addEventListener('click', () => {
+      const v = b.dataset.view;
+      if (v !== 'workbench') closeStream();
+      showView(v);
+      if (v === 'workspace') loadWorkspace().catch(() => {});
+      if (v === 'backtest') loadBacktest().catch(() => {});
+    }));
+    $('#btnGoSingle').addEventListener('click', () => showView('upload'));
+    $('#btnUploadBackWs').addEventListener('click', () => { showView('workspace'); loadWorkspace().catch(() => {}); });
+
+    const drop = $('#wsDropzone'), input = $('#wsFileInput');
+    $('#btnWsPick').addEventListener('click', (e) => { e.stopPropagation(); input.click(); });
+    drop.addEventListener('click', (e) => { if (e.target.closest('button') || e.target.closest('input')) return; input.click(); });
+    input.addEventListener('change', () => { if (input.files && input.files.length) { wsUploadFiles([...input.files]); input.value = ''; } });
+    ['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('hover'); }));
+    ['dragleave', 'drop'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove('hover'); }));
+    drop.addEventListener('drop', (e) => { const fs = e.dataTransfer && e.dataTransfer.files; if (fs && fs.length) wsUploadFiles([...fs]); });
+    $('#btnWsSample').addEventListener('click', loadSampleWorkspace);
+    $('#btnWsExtract').addEventListener('click', extractWorkspace);
+    $('#btnWsClear').addEventListener('click', clearWorkspace);
+    $('#btnWsConfirmReady').addEventListener('click', () => wsConfirm({ all: true, confirmed: true }));
+    $('#btnWsConfirmSelected').addEventListener('click', () => {
+      const ids = $$('.ws-pick:checked').map((c) => c.dataset.id);
+      if (!ids.length) { toast('请先勾选要确认的记录', 'err'); return; }
+      wsConfirm({ ids, confirmed: true });
+    });
+    $('#btnWsUnconfirm').addEventListener('click', () => {
+      const ids = $$('.ws-pick:checked').map((c) => c.dataset.id);
+      if (!ids.length) { toast('请先勾选要取消确认的记录', 'err'); return; }
+      wsConfirm({ ids, confirmed: false });
+    });
+    $('#btnWsRun').addEventListener('click', runWorkspace);
+
+    $('#btnRunBacktest').addEventListener('click', runBacktest);
+  }
+
+  async function loadWorkspace() {
+    const res = await api('/api/workspace');
+    if (res.ok) { S.ws = res; renderWorkspace(); }
+  }
+
+  async function wsUploadFiles(files) {
+    const loading = $('#wsUploading');
+    loading.hidden = false;
+    try {
+      const fd = new FormData();
+      files.forEach((f) => fd.append('file', f, f.name));
+      const res = await api('/api/workspace/upload', { method: 'POST', body: fd });
+      if (!res.ok) throw new Error(res.error || '上传失败');
+      S.ws = res;
+      renderWorkspace();
+      if ((res.errors || []).length) toast('部分文件未接收：' + res.errors.join('；'), 'err');
+      else toast(`已加入 ${files.length} 个文件`, 'ok');
+    } catch (e) {
+      toast(e.message || '上传失败', 'err');
+    } finally { loading.hidden = true; }
+  }
+
+  async function loadSampleWorkspace() {
+    try {
+      busy(true, '正在载入示例工作区…');
+      const res = await api('/api/workspace/sample', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      if (!res.ok) throw new Error(res.error || '载入失败');
+      S.ws = res; renderWorkspace();
+      toast('已载入示例工作区（表格片段 + 文字标注）', 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+    finally { busy(false); }
+  }
+
+  async function extractWorkspace() {
+    if (!S.ws || !(S.ws.docs || []).length) { toast('请先上传或载入工作区文件', 'err'); return; }
+    try {
+      busy(true, hasAI() ? `AI（${S.settings.ai_model}）正在阅读工作区文档并抽取候选底稿…` : '正在用规则抽取候选底稿…', '跨文件读取、归并公司-年份并生成来源引用；数值会由本地代码校验');
+      const res = await api('/api/workspace/extract', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      if (!res.ok) throw new Error(res.error || '抽取失败');
+      S.ws = res; renderWorkspace();
+      if (res.mode === 'rules' && res.ai_error) toast('AI 抽取失败，已回退规则抽取：' + res.ai_error, 'err');
+      else if (res.mode === 'ai') toast('AI 抽取完成，请在底稿中核对并确认', 'ok');
+      else toast('抽取完成，请在底稿中核对并确认', 'ok');
+    } catch (e) { toast(e.message || '抽取失败', 'err'); }
+    finally { busy(false); }
+  }
+
+  async function clearWorkspace() {
+    if (!confirm('确认清空当前工作区（文档与候选记录）？已生成的历史交付物不会删除。')) return;
+    try {
+      const res = await api('/api/workspace/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      if (res.ok) { S.ws = res; renderWorkspace(); toast('工作区已清空', 'ok'); }
+    } catch (e) { toast(e.message, 'err'); }
+  }
+
+  async function wsConfirm(payload) {
+    try {
+      const res = await api('/api/workspace/confirm', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      if (!res.ok) throw new Error(res.error || '操作失败');
+      S.ws = res; renderWorkspace();
+      toast(payload.confirmed === false ? '已取消确认' : '已确认选定记录', 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+  }
+
+  async function runWorkspace() {
+    try {
+      busy(true, '正在准备已确认底稿…');
+      const res = await api('/api/workspace/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      if (!res.ok) throw new Error(res.error || '无法开始计量');
+      busy(false);
+      S.ingest = res;
+      S.mapping = res.mapping || {};
+      $('#btnBackPrepare').textContent = '← 返回工作区';
+      startRun();
+    } catch (e) { busy(false); toast(e.message, 'err'); }
+  }
+
+  function renderWorkspace() {
+    const ws = S.ws || { docs: [], records: [], unresolved: [], summary_counts: {}, mode: null, ai_error: null, summary: '' };
+    const docs = ws.docs || [], records = ws.records || [], counts = ws.summary_counts || {};
+    $('#wsDocSummary').textContent = `${docs.length} 个文档`;
+    $('#wsDocs').innerHTML = docs.map((d) => `
+      <div class="ws-doc-row">
+        <span class="ws-doc-kind">${esc((d.suffix || '').replace('.', '').toUpperCase() || d.kind)}</span>
+        <span class="ws-doc-name" title="${esc(d.display_name)}">${esc(d.display_name)}</span>
+        <span class="ws-doc-meta">${d.kind === 'pdf' ? 'PDF' : d.kind === 'table' ? '表格' : '文本'} · ${fmtBytes(d.size)}</span>
+      </div>`).join('');
+    $('#btnWsExtract').disabled = !docs.length;
+    const modeText = ws.mode === 'ai' ? 'AI 抽取' : ws.mode === 'rules' ? '规则兜底' : '未抽取';
+    $('#wsModeBadge').textContent = modeText;
+    let summaryHtml = '';
+    if (!docs.length) summaryHtml = '工作区为空。请先放入表格片段、文字标注或年报 PDF 片段。';
+    else if (!records.length) summaryHtml = `已放入 <b>${docs.length}</b> 个片段文件，尚未抽取。点击左侧「AI 抽取候选底稿」开始。`;
+    else {
+      summaryHtml = `共 <b>${counts.record_count || 0}</b> 条候选记录：通过校验 <b>${counts.ready_count || 0}</b> 条，需复核 <b>${counts.needs_review_count || 0}</b> 条，已确认 <b>${counts.confirmed_count || 0}</b> 条；未解决片段 <b>${counts.unresolved_count || 0}</b> 条。` +
+        (ws.summary ? `<br><span style="color:var(--muted)">${esc(ws.summary)}</span>` : '');
+      if (ws.ai_error) summaryHtml += `<br><span style="color:var(--text)">AI 抽取提示：${esc(ws.ai_error)}</span>`;
+    }
+    $('#wsSummary').innerHTML = summaryHtml;
+    const unres = ws.unresolved || [];
+    $('#wsUnresolved').hidden = !unres.length;
+    $('#wsUnresolved').innerHTML = unres.length ? '<b>未解决片段：</b><br>' + unres.slice(0, 8).map((u) => `· ${esc(u.source_file || '')}：${esc(u.reason || '')}`).join('<br>') : '';
+    $('#wsLedgerSub').textContent = `${records.length} 条记录，${counts.confirmed_count || 0} 条已确认`;
+    const tbl = $('#wsLedgerTable');
+    if (!records.length) {
+      tbl.innerHTML = '<tr><td style="text-align:center;color:var(--dim)">暂无候选记录。上传片段后点击「AI 抽取候选底稿」。</td></tr>';
+    } else {
+      let html = '<tr><th>选</th><th>状态</th><th>公司</th><th>代码</th><th>年份</th><th>应收(千元)</th><th>计提率</th><th>核销</th><th>置信度</th><th>来源</th><th>证据摘录</th><th>校验问题</th></tr>';
+      records.forEach((r) => {
+        const ready = r.status === 'ready';
+        const src = (r.sources || []).map((x) => `${x.file || ''}${x.locator ? ' / ' + x.locator : ''}${x.missing ? '（来源缺失）' : ''}`).join('；');
+        const st = r.confirmed ? '<span class="ws-pill ok">已确认</span>' : ready ? '<span class="ws-pill warn">候选通过</span>' : '<span class="ws-pill bad">需复核</span>';
+        html += `<tr>
+          <td class="nowrap"><input type="checkbox" class="ws-pick" data-id="${esc(r.id)}" ${r.confirmed ? 'checked' : ''} ${ready ? '' : 'disabled'}></td>
+          <td class="nowrap">${st}</td>
+          <td class="nowrap">${esc(r.name || '—')}</td>
+          <td class="nowrap">${esc(r.code || '—')}</td>
+          <td class="nowrap">${esc(r.year || '—')}</td>
+          <td class="nowrap">${num(r.ar_total, 2)}</td>
+          <td class="nowrap">${pct(r.disclosed_comp_rate)}</td>
+          <td class="nowrap">${r.actual_writeoff == null ? '—' : num(r.actual_writeoff, 2)}</td>
+          <td class="nowrap">${r.confidence == null ? '—' : Math.round(r.confidence * 100) + '%'}</td>
+          <td class="ev-source">${esc(src || '—')}</td>
+          <td class="ev-quote">${esc(r.evidence_quote || '—')}</td>
+          <td class="ws-issue">${esc((r.issues || []).join('；') || '—')}</td>
+        </tr>`;
+      });
+      tbl.innerHTML = html;
+    }
+    $('#btnWsRun').disabled = !(counts.confirmed_count > 0);
+  }
+
+  async function loadBacktest() {
+    const res = await api('/api/backtest');
+    if (res.ok && res.result) { S.backtest = res.result; renderBacktest(res.result); }
+  }
+
+  async function runBacktest() {
+    try {
+      const start = Number($('#btStart').value || 2022);
+      const end = Number($('#btEnd').value || 2025);
+      if (start > end) { toast('起始年不能大于结束年', 'err'); return; }
+      busy(true, '正在运行滚动回测…', '使用当前实现口径（含前瞻因子显著性门槛）');
+      const res = await api('/api/backtest/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ start_year: start, end_year: end }) });
+      if (!res.ok) throw new Error(res.error || '回测失败');
+      S.backtest = res.result;
+      renderBacktest(res.result);
+      toast('回测完成', 'ok');
+    } catch (e) { toast(e.message || '回测失败', 'err'); }
+    finally { busy(false); }
+  }
+
+  function renderBacktest(result) {
+    if (!result) return;
+    const s = result.summary || {};
+    const fmtPp = (v) => v == null ? '—' : Number(v).toFixed(2) + ' pp';
+    const fmtCorr = (v) => v == null ? '—' : Number(v).toFixed(3);
+    $('#btStatus').textContent = `样本 ${s.matched || 0}/${s.n || 0} 条有披露值 · 生成时间 ${result.generated_at || ''}`;
+    $('#btSummaryCards').innerHTML = `
+      <div class="sum-tile"><b>${s.matched || 0}/${s.n || 0}</b><span>有效样本</span></div>
+      <div class="sum-tile"><b>${fmtPp(s.mae_m0_pp)}</b><span>M0 平均绝对误差</span></div>
+      <div class="sum-tile"><b>${fmtPp(s.mae_hist_pp)}</b><span>历史均值基准 MAE</span></div>
+      <div class="sum-tile"><b>${fmtPp(s.mae_industry_pp)}</b><span>M0 vs 行业均值</span></div>
+      <div class="sum-tile"><b>${fmtCorr(s.corr_m0_disclosed)}</b><span>M0−披露相关系数</span></div>
+      <div class="sum-tile"><b>${s.n_significant_years || 0} / ${s.n_fallback_years || 0}</b><span>前瞻显著 / 回退年度样本</span></div>`;
+    $('#btNote').hidden = false;
+    $('#btNote').textContent = '说明：本页是当前实现口径的回测。前瞻因子已启用统计显著性门槛，当前样本上斜率不显著，因子回退 1.0，因此 M1=M0；历史研究文档中的 MAE −21.7% 来自未加门槛的旧前瞻因子口径，不与本页数字混用。';
+    let yh = '<tr><th>年份</th><th>样本</th><th>匹配披露</th><th>M0 MAE(pp)</th><th>M1 MAE(pp)</th><th>历史均值 MAE(pp)</th><th>M0 vs 行业均值(pp)</th><th>M0−披露相关系数</th></tr>';
+    (result.by_year || []).forEach((y) => {
+      yh += `<tr><td>${esc(y.year)}</td><td>${y.n}</td><td>${y.matched}</td><td>${y.mae_m0 == null ? '—' : Number(y.mae_m0).toFixed(2)}</td><td>${y.mae_m1 == null ? '—' : Number(y.mae_m1).toFixed(2)}</td><td>${y.mae_hist == null ? '—' : Number(y.mae_hist).toFixed(2)}</td><td>${y.mae_industry == null ? '—' : Number(y.mae_industry).toFixed(2)}</td><td>${y.corr_m0_disclosed == null ? '—' : Number(y.corr_m0_disclosed).toFixed(3)}</td></tr>`;
+    });
+    $('#btYearTable').innerHTML = yh;
+    const cases = (result.cases || []).slice().sort((a, b) => Math.abs((b.diff_m0_vs_disclosed_pp || 0)) - Math.abs((a.diff_m0_vs_disclosed_pp || 0)));
+    $('#btCaseSub').textContent = `共 ${cases.length} 条，按 |M0−披露| 从大到小排列`;
+    let ch = '<tr><th>公司</th><th>年份</th><th>M0</th><th>M1</th><th>公司披露</th><th>M0−披露(pp)</th><th>历史均值</th><th>历史均值−披露(pp)</th><th>前瞻因子</th><th>因子状态</th></tr>';
+    cases.forEach((c) => {
+      const fb = c.forward_significant ? '显著' : ({ insufficient_years: '样本不足', missing_macro_current: '缺当期宏观', not_significant: '斜率不显著', invalid_fit: '回归无效' }[c.forward_fallback] || '回退');
+      ch += `<tr><td>${esc(c.name)}</td><td>${esc(c.year)}</td><td>${pct(c.m0_rate)}</td><td>${pct(c.m1_rate)}</td><td>${pct(c.disclosed_rate)}</td><td>${c.diff_m0_vs_disclosed_pp == null ? '—' : pp(c.diff_m0_vs_disclosed_pp)}</td><td>${pct(c.hist_mean_rate)}</td><td>${c.diff_histmean_vs_disclosed_pp == null ? '—' : pp(c.diff_histmean_vs_disclosed_pp)}</td><td>${c.forward_factor == null ? '—' : Number(c.forward_factor).toFixed(3)}</td><td>${fb}</td></tr>`;
+    });
+    $('#btCaseTable').innerHTML = ch;
+    $('#btMethodology').innerHTML = '<b>口径与方法：</b><ul>' + (result.methodology || []).map((m) => `<li>${esc(m)}</li>`).join('') + '</ul>';
   }
 
   // 启动

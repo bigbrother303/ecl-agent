@@ -9,6 +9,7 @@ DATA_FILES = ['历史账龄库.csv', '历史核销标签.csv', '宏观时序.csv
 DATAS = [
     (str(ROOT / 'web'), 'web'),
     (str(ROOT / 'docs'), 'docs'),
+    (str(ROOT / 'data' / 'workspace_samples'), 'data/workspace_samples'),
 ] + [(str(ROOT / 'data' / f), 'data') for f in DATA_FILES]
 HIDDEN = [
     'server',

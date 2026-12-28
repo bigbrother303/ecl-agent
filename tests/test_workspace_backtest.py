@@ -1,0 +1,154 @@
+"""证据工作区、AI/规则抽取、候选确认与盲算回测实验室测试。"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from conftest import (
+    ROOT, collect_sse, http_json, http_request, multipart_files, save_xlsx,
+)
+
+from core import backtest, pipeline, workspace as ws
+
+
+def test_read_document_table_and_text_and_no_local_path_in_prompt(tmp_path):
+    csv_path = tmp_path / '账龄.csv'
+    csv_path.write_text('标题\n股票代码,公司名称,年份,应收账款合计,1年以内,1-2年,2-3年,3-4年,4-5年,5年以上\n'
+                        '000157,中联重科,2024,1000,600,200,100,50,30,20\n', encoding='utf-8-sig')
+    txt_path = tmp_path / '标注.txt'
+    txt_path.write_text('中联重科 2024 年公司自披露综合计提率 15.12%', encoding='utf-8')
+    d1 = ws.read_document(csv_path, '账龄.csv')
+    d2 = ws.read_document(txt_path, '标注.txt')
+    assert d1['kind'] == 'table' and d1['sheets']
+    assert d2['kind'] == 'text' and '15.12%' in d2['text']
+    payload = ws.doc_for_prompt({'display_name': '账龄.csv', 'kind': 'table', 'sheets': d1['sheets']}, csv_path)
+    assert str(tmp_path) not in json.dumps(payload, ensure_ascii=False)
+
+
+def test_heuristic_extract_and_merge_with_citations(tmp_path):
+    sample_dir = ROOT / 'data' / 'workspace_samples'
+    docs, paths = [], {}
+    for f in sorted(sample_dir.iterdir()):
+        if f.is_file():
+            docs.append(ws.read_document(f, f.name))
+            paths[f.name] = f
+    res = ws.extract_workspace(docs, paths, settings={})
+    assert res['mode'] == 'rules'
+    recs = res['records']
+    assert len(recs) == 2
+    by_key = {(r['code'], r['year']): r for r in recs}
+    r = by_key[('000157', '2024')]
+    assert r['name'] == '中联重科'
+    assert r['ar_total'] == pytest.approx(28874158.02, rel=1e-6)
+    assert r['age_1y'] == pytest.approx(16876251.98, rel=1e-6)
+    assert r['disclosed_comp_rate'] == pytest.approx(0.151224, rel=1e-6)
+    assert r['actual_writeoff'] == pytest.approx(252288.37, rel=1e-6)
+    assert r['status'] == 'ready' and r['confirmed'] is False
+    assert r['sources'] and r['sources'][0]['file'] in ('账龄片段_2024.csv', '文字标注_披露与核销.txt')
+    assert r['id'] in {x['id'] for x in recs}
+    # 确认后转 DataFrame 可直接被 pipeline 接收
+    for x in recs:
+        x['confirmed'] = True
+    df = ws.records_to_df(recs)
+    assert len(df) == 2
+    ok, errs = pipeline.agent_a_validate(pipeline._normalize_df(df))
+    assert len(ok) == 2 and errs == []
+
+
+def test_ai_extract_validation_rejects_invented_source_and_merges(tmp_path, monkeypatch):
+    csv_path = tmp_path / '片段.csv'
+    csv_path.write_text('股票代码,公司名称,年份,应收账款合计,1年以内,1-2年,2-3年,3-4年,4-5年,5年以上\n'
+                        '688001,测试公司,2024,1000,600,200,100,50,30,20\n', encoding='utf-8-sig')
+    docs = [ws.read_document(csv_path, '片段.csv')]
+    paths = {'片段.csv': csv_path}
+    monkeypatch.setattr(ws, '_chat', lambda settings, payload: {
+        'records': [
+            {'code': '688001', 'name': '测试公司', 'year': '2024', 'ar_total': '1000万元',
+             'age_1y': '600万元', 'age_1_2y': '200万元', 'age_2_3y': '100万元',
+             'age_3_4y': '50万元', 'age_4_5y': '30万元', 'age_5py': '20万元', 'unit': '万元',
+             'disclosed_comp_rate': '0.85', 'rate_unit': 'percent', 'actual_writeoff': '10万元',
+             'source_file': '片段.csv', 'source_locator': '第2行', 'evidence_quote': '688001 …',
+             'confidence': 0.9},
+            # 另一个来源不存在的记录：必须被标记来源问题，不能静默通过
+            {'code': '688002', 'name': '捏造来源公司', 'year': '2024', 'ar_total': 1000,
+             'age_1y': 600, 'age_1_2y': 200, 'age_2_3y': 100, 'age_3_4y': 50, 'age_4_5y': 30, 'age_5py': 20,
+             'unit': '千元', 'source_file': '/etc/passwd', 'source_locator': 'x', 'evidence_quote': 'x'},
+        ],
+        'unresolved': [{'source_file': '片段.csv', 'reason': '缺少某年度'}],
+        'summary': 'test',
+    })
+    res = ws.extract_workspace(docs, paths, {'ai_base_url': 'http://x', 'ai_api_key': 'k', 'ai_model': 'm'})
+    assert res['mode'] == 'ai'
+    by_code = {r['code']: r for r in res['records']}
+    r1 = by_code['688001']
+    assert r1['ar_total'] == pytest.approx(10000.0)  # 1000 万元 -> 10000 千元
+    assert r1['disclosed_comp_rate'] == pytest.approx(0.0085)  # percent 模式 0.85% -> 0.0085
+    assert r1['status'] == 'ready'
+    r2 = by_code['688002']
+    assert '/' not in r2.get('source_file', '') and '..' not in r2.get('source_file', '')
+    assert r2['source_file'] == 'passwd' and r2['sources'][0].get('missing') is True
+    assert r2['status'] == 'needs_review'
+    assert any('来源' in i for i in r2['issues'])
+    assert len(res['unresolved']) == 1
+
+
+def test_backtest_metrics_and_no_lookahead_smoke():
+    res = backtest.run_backtest(ROOT, 2022, 2025)
+    s = res['summary']
+    assert s['n'] >= 80 and s['matched'] >= 80
+    assert s['mae_m0_pp'] is not None and s['mae_m0_pp'] > 0
+    assert s['mae_m1_pp'] == pytest.approx(s['mae_m0_pp'], abs=1e-9)
+    assert s['corr_m0_disclosed'] is not None
+    assert s['n_significant_years'] == 0 and s['n_fallback_years'] == s['n']
+    assert len(res['by_year']) == 4
+    assert all(c['year'].isdigit() for c in res['cases'])
+    # 每个结果的前瞻因子回退原因有记录
+    assert any(c['forward_fallback'] in ('not_significant', 'insufficient_years', 'missing_macro_current') for c in res['cases'])
+
+
+def test_workspace_api_flow_sample_confirm_run_and_backtest(api_server):
+    base = api_server['base']
+    # 初始空状态
+    code, st = http_json(base + '/api/workspace')
+    assert st['ok'] is True and st['docs'] == [] and st['records'] == []
+    # 空工作区不能抽取
+    code, bad = http_json(base + '/api/workspace/extract', {})
+    assert bad['ok'] is False
+    # 载入示例工作区
+    code, sample = http_json(base + '/api/workspace/sample', {})
+    assert code == 200 and sample['ok'] is True and len(sample['docs']) == 2
+    # 无 AI 配置时用规则抽取（api_server 临时配置默认无 key）
+    code, ext = http_json(base + '/api/workspace/extract', {})
+    assert code == 200 and ext['ok'] is True, ext
+    assert ext['mode'] == 'rules' and len(ext['records']) == 2
+    assert ext['summary_counts']['ready_count'] == 2
+    # 未确认不能运行
+    code, run_bad = http_json(base + '/api/workspace/run', {})
+    assert run_bad['ok'] is False
+    # 确认全部
+    code, conf = http_json(base + '/api/workspace/confirm', {'all': True})
+    assert conf['summary_counts']['confirmed_count'] == 2
+    # 启动工作区流水线（reuse SSE）
+    code, job = http_json(base + '/api/workspace/run', {})
+    assert job['ok'] is True and job['diagnosis']['ready'] is True, job
+    evs = collect_sse(f"{base}/api/run/stream?job={job['job_id']}")
+    fin = evs[-1]
+    assert fin['stage'] == 'finished'
+    res = fin['result']
+    assert res['n_valid'] == 2 and len(res['results']) == 2
+    r = [x for x in res['results'] if x['code'] == '000157' and x['year'] == '2024'][0]
+    assert r['disclosed_source'] == 'input'
+    assert r['disclosed_rate'] == pytest.approx(0.151224, rel=1e-5)
+    assert res['outputs']['excel'] and res['outputs']['docx']
+    # 回测 API
+    code, bt = http_json(base + '/api/backtest/run', {'start_year': 2022, 'end_year': 2025})
+    assert code == 200 and bt['ok'] is True, bt
+    assert bt['result']['summary']['matched'] >= 80
+    code, latest = http_json(base + '/api/backtest')
+    assert latest['ok'] is True and latest['result']['summary']['matched'] == bt['result']['summary']['matched']
+    # 清空工作区
+    code, cleared = http_json(base + '/api/workspace/clear', {})
+    assert cleared['docs'] == [] and cleared['records'] == []

@@ -485,11 +485,13 @@ def _input_disclosures(rows: pd.DataFrame) -> dict:
     return out
 
 
-def agent_c_judge(results: list[dict], answer_key: pd.DataFrame, fallback: dict | None = None) -> list[dict]:
+def agent_c_judge(results: list[dict], answer_key: pd.DataFrame, fallback: dict | None = None,
+                 prefer_input: bool = False) -> list[dict]:
     """Agent C：此时才读判分参考数据，逐条判卷 + 行业均值基准。
 
-    优先使用判分参考数据（35 家预置样本）；判分参考数据里没有的公司-期，若用户输入表自带
-    披露计提率/实际核销额列，则用输入自带值作对比（disclosed_source='input'）。
+    默认优先使用判分参考数据（35 家预置样本），未收录时用输入表自带披露值；
+    prefer_input=True（证据工作区）时优先使用用户确认/输入提供的披露值，
+    disclosed_source 仍为 'input'，其余字段与默认口径一致。
     """
     ak_by_key = {}
     year_vals: dict[str, list[float]] = {}
@@ -518,10 +520,13 @@ def agent_c_judge(results: list[dict], answer_key: pd.DataFrame, fallback: dict 
                     page = None
         src = 'answer_key' if disc is not None else None
         fb = (fallback or {}).get((r['code'], str(r['year']))) or {}
-        if disc is None and fb.get('disc') is not None:
+        if prefer_input and fb.get('disc') is not None:
             disc = fb['disc']
             src = 'input'
-        if wo is None and fb.get('wo') is not None:
+        elif disc is None and fb.get('disc') is not None:
+            disc = fb['disc']
+            src = 'input'
+        if fb.get('wo') is not None and (prefer_input or wo is None):
             wo = fb['wo']
         ind_avg = ind_avg_by_year.get(str(r['year']))
         r2 = dict(r)
@@ -543,7 +548,8 @@ def agent_c_judge(results: list[dict], answer_key: pd.DataFrame, fallback: dict 
 
 def run_pipeline(input_path, out_dir: str | Path | None = None, base: Path = BASE,
                  progress: Callable[[dict], None] | None = None,
-                 prepared_df: pd.DataFrame | None = None, meta: dict | None = None) -> dict:
+                 prepared_df: pd.DataFrame | None = None, meta: dict | None = None,
+                 prefer_input: bool = False) -> dict:
     """完整 A→B→C 流程。返回 dict（含 results、errors、outputs 路径）。
 
     input_path 可以是文件路径，也可以是已经过智能识表/字段映射的 DataFrame。
@@ -611,7 +617,7 @@ def run_pipeline(input_path, out_dir: str | Path | None = None, base: Path = BAS
          message=f'完成 {len(b)} 家公司-期的迁徙率盲算与前瞻因子回归')
 
     emit('C', 'running', message='盲算结果已锁定，开始读取判分参考数据并逐条复核')
-    c = agent_c_judge(b, load_answer_key(base), _input_disclosures(rows))
+    c = agent_c_judge(b, load_answer_key(base), _input_disclosures(rows), prefer_input=prefer_input)
     emit('C', 'done', results=c,
          message=f'判卷完成：匹配披露值 {sum(1 for r in c if r.get("disclosed_rate") is not None)} / {len(c)} 条')
 

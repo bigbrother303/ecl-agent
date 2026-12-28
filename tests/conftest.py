@@ -214,3 +214,17 @@ def api_server(tmp_path, monkeypatch):
         httpd.server_close()
         with srv.JOBS_LOCK:
             srv.JOBS.clear()
+
+
+def multipart_files(files: list[tuple[str, bytes]]):
+    """Build a multipart/form-data body with multiple file parts under field 'file'."""
+    boundary = '----ECLAgentMultiBoundary7MA4YWxkTrZu0gW'
+    chunks = []
+    for filename, content in files:
+        chunks.append((
+            f'--{boundary}\r\n'
+            f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+            f'Content-Type: application/octet-stream\r\n\r\n'
+        ).encode('utf-8') + content + b'\r\n')
+    chunks.append(f'--{boundary}--\r\n'.encode('utf-8'))
+    return b''.join(chunks), f'multipart/form-data; boundary={boundary}'

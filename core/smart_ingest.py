@@ -181,9 +181,11 @@ def _rate_to_decimal(v, mode: str = 'auto') -> float | None:
 
 
 def _sniff_csv_sep(text: str) -> str:
-    """从 CSV 首行猜分隔符：逗号 / 制表符 / 分号 / 竖线。"""
-    line = next((ln for ln in text.splitlines() if ln.strip()), '')
-    counts = {sep: line.count(sep) for sep in (',', '\t', ';', '|')}
+    """从前若干行猜分隔符，避免首行是单列标题时误判。"""
+    lines = [ln for ln in text.splitlines() if ln.strip()][:30]
+    if not lines:
+        return ','
+    counts = {sep: sum(ln.count(sep) for ln in lines) for sep in (',', '\t', ';', '|')}
     best_sep, best_n = max(counts.items(), key=lambda kv: kv[1])
     return best_sep if best_n > 0 else ','
 
@@ -206,9 +208,18 @@ def read_workbook(path: str | Path) -> dict[str, pd.DataFrame]:
             try:
                 text = raw_bytes.decode(enc)
                 sep = _sniff_csv_sep(text)
-                # 用已解码文本读取，避免 pandas 对 utf-16 等编码的兼容问题
+                # 用 csv.reader 解析，容忍标题行/脚注行列数不一致，并保留空行以对齐 Excel 行号
+                import csv
                 from io import StringIO
-                df = pd.read_csv(StringIO(text), header=None, dtype=object, sep=sep, skip_blank_lines=False)
+                rows = []
+                for rec_row in csv.reader(StringIO(text), delimiter=sep):
+                    rows.append(rec_row)
+                max_cols = max((len(r) for r in rows), default=0)
+                if max_cols == 0:
+                    df = pd.DataFrame()
+                else:
+                    padded = [r + [''] * (max_cols - len(r)) for r in rows]
+                    df = pd.DataFrame(padded, dtype=object)
                 break
             except Exception as e:  # noqa: BLE001
                 last_err = e

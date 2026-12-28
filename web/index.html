@@ -23,7 +23,12 @@
       </div>
     </div>
     <div class="top-actions">
-      <button class="status-pill" id="aiPill" title="点击配置 AI 识表接口"><span class="dot" id="aiDot"></span><span id="aiPillText">AI 识表：检查中…</span></button>
+      <nav class="nav-tabs" aria-label="主功能">
+        <button class="nav-tab active" data-view="workspace">证据工作区</button>
+        <button class="nav-tab" data-view="upload">单表映射</button>
+        <button class="nav-tab" data-view="backtest">回测实验室</button>
+      </nav>
+      <button class="status-pill" id="aiPill" title="点击配置 AI 接口"><span class="dot" id="aiDot"></span><span id="aiPillText">AI：检查中…</span></button>
       <button class="top-btn" id="btnHistory" title="运行历史">历史</button>
       <button class="top-btn" id="btnSettings" title="设置">设置</button>
       <button class="top-btn danger" id="btnExit" title="关闭本地服务">退出</button>
@@ -31,8 +36,57 @@
   </header>
 
   <main>
-    <!-- ============ 1. 上传首页 ============ -->
-    <section id="viewUpload" class="view">
+    <!-- ============ 0. 证据工作区（主入口） ============ -->
+    <section id="viewWorkspace" class="view">
+      <div class="hero compact">
+        <div class="hero-badge"><span class="pulse-dot"></span>证据工作区 · 散落表格 + 文字标注 + 年报片段</div>
+        <h1>把散落的数据和文字标注交给 Agent，<br><span class="grad-text">抽取成可审计的 ECL 底稿。</span></h1>
+        <p class="hero-sub">支持同时上传多个 Excel/CSV 片段、TXT/MD/JSON 文字标注与 PDF 年报片段。AI 读取当前工作区全部文档并起草候选记录（附来源引用、定位与置信度），你确认后才进入 A/B/C 计量。</p>
+      </div>
+      <div class="workspace-grid">
+        <div class="card ws-upload-card">
+          <div class="card-head"><h3>证据文件</h3><span class="card-sub" id="wsDocSummary">0 个文档</span></div>
+          <div class="dropzone small" id="wsDropzone">
+            <input type="file" id="wsFileInput" multiple accept=".xlsx,.xlsm,.xls,.csv,.txt,.md,.json,.pdf" hidden>
+            <div class="drop-icon small"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg></div>
+            <div class="drop-title">将多个片段文件拖入此处，或点击选择文件</div>
+            <div class="drop-hint">.xlsx / .xlsm / .xls / .csv · .txt / .md / .json · .pdf（PDF 经 pdftotext 提取文本）</div>
+            <div class="drop-actions">
+              <button class="btn primary" id="btnWsPick">选择文件</button>
+              <button class="btn ghost" id="btnWsSample">载入示例工作区</button>
+            </div>
+            <div class="drop-loading" id="wsUploading" hidden><span class="spinner"></span><span>正在上传并读取片段…</span></div>
+          </div>
+          <div class="ws-docs" id="wsDocs"></div>
+          <div class="ws-actions">
+            <button class="btn primary" id="btnWsExtract" disabled>AI 抽取候选底稿</button>
+            <button class="btn ghost" id="btnWsClear">清空工作区</button>
+          </div>
+          <div class="ai-note" id="wsNote">AI 权限范围：读取当前工作区上传的全部文档、跨文件归并公司-年份、起草候选记录；不访问工作区之外的本地文件，不执行代码或命令。候选记录必须由你确认后才参与 A/B/C 计量；数值换算与勾稽校验由本地代码完成。</div>
+        </div>
+        <div class="card ws-ai-card">
+          <div class="card-head"><h3>抽取状态</h3><span class="card-sub" id="wsModeBadge">未抽取</span></div>
+          <div id="wsSummary" class="ws-summary">工作区为空。请先放入表格片段、文字标注或年报 PDF 片段。</div>
+          <div id="wsUnresolved" class="ws-unresolved" hidden></div>
+          <div class="ws-aux-link">已经整理好标准账龄表？<button class="link-btn" id="btnGoSingle">转到单表映射（辅助入口）→</button></div>
+        </div>
+      </div>
+      <div class="card ws-ledger-card">
+        <div class="card-head"><h3>证据底稿 · 候选记录</h3><span class="card-sub" id="wsLedgerSub">0 条记录</span></div>
+        <div class="table-wrap ws-table-wrap"><table id="wsLedgerTable"></table></div>
+        <div class="ws-ledger-actions">
+          <button class="btn ghost small" id="btnWsConfirmReady">确认全部通过校验的记录</button>
+          <button class="btn ghost small" id="btnWsConfirmSelected">确认选中记录</button>
+          <button class="btn ghost small" id="btnWsUnconfirm">取消选中确认</button>
+          <div class="spacer"></div>
+          <button class="btn primary" id="btnWsRun" disabled>用已确认底稿开始计量 →</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ 1. 单表映射（辅助入口） ============ -->
+    <section id="viewUpload" class="view" hidden>
+      <div class="aux-bar"><button class="back-btn" id="btnUploadBackWs">← 返回证据工作区</button><span>辅助入口：已有整理好的标准应收账款账龄表时，可直接拖入并手动映射字段</span></div>
       <div class="hero">
         <div class="hero-badge"><span class="pulse-dot"></span>多表头格式支持 · AI 辅助识表 · 本地计算</div>
         <h1>导入应收账款账龄表，<br><span class="grad-text">完成三 Agent 自动计量。</span></h1>
@@ -210,6 +264,32 @@
           <button class="btn ghost" id="btnAgain">重新上传文件</button>
         </div>
       </section>
+    </section>
+
+    <!-- ============ 4. 回测实验室 ============ -->
+    <section id="viewBacktest" class="view" hidden>
+      <div class="view-head">
+        <div class="view-title-wrap">
+          <h2>盲算回测实验室</h2>
+          <div class="file-meta">35 家公司 · 198 份年报/半年报 · 当前实现口径的滚动回测（不混合历史旧口径数字）</div>
+        </div>
+        <div class="mode-badge">当前口径</div>
+      </div>
+      <div class="card">
+        <div class="bt-controls">
+          <label class="field inline"><span>起始年</span><select id="btStart"><option value="2021">2021</option><option value="2022" selected>2022</option><option value="2023">2023</option></select></label>
+          <label class="field inline"><span>结束年</span><select id="btEnd"><option value="2024">2024</option><option value="2025" selected>2025</option><option value="2026">2026</option></select></label>
+          <button class="btn primary" id="btnRunBacktest">运行回测</button>
+          <span class="card-sub" id="btStatus"></span>
+        </div>
+        <div id="btSummaryCards" class="results-summary bt-summary"></div>
+        <div id="btNote" class="ai-note" hidden></div>
+        <div class="card-head" style="margin-top:18px"><h3>分年度表现</h3><span class="card-sub">MAE 单位：百分点（pp）</span></div>
+        <div class="table-wrap"><table id="btYearTable"></table></div>
+        <div class="card-head" style="margin-top:18px"><h3>个股明细</h3><span class="card-sub" id="btCaseSub"></span></div>
+        <div class="table-wrap ws-table-wrap"><table id="btCaseTable"></table></div>
+        <div id="btMethodology" class="bt-method"></div>
+      </div>
     </section>
   </main>
 </div>

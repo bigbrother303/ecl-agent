@@ -1,8 +1,12 @@
 # ECL Agent · 应收账款预期信用损失三阶段计量台
 
-本地桌面式应用：导入 Excel/CSV 应收账款账龄表，由可选的 AI 或内置规则识别表头与口径，再由三个确定性程序阶段（Agent A 校验、Agent B 盲算、Agent C 判卷）执行计量，并生成 Excel / Word / PPT / Markdown 交付物与复核工单。双击 Windows exe 即可运行；纯本地计算，不包含 Langflow，也不依赖预置固定模板。生成式模型只用于可选的表格字段识别，不参与数值计算。
+本地桌面式应用：把散落的 **Excel/CSV 片段、TXT/MD 文字标注与年报 PDF 片段** 放进证据工作区，由 AI 阅读全部文档并起草带来源引用、定位与置信度的 ECL 候选底稿；人工确认后，再由三个确定性程序阶段（Agent A 校验、Agent B 盲算、Agent C 判卷）执行计量并生成 Excel / Word / PPT / Markdown 交付物与复核工单。已经整理好标准账龄表时，可用「单表映射」辅助入口；另有「回测实验室」用 35 家公司历史样本做当前口径的滚动回测。
 
-![首页](docs/screenshots/01-home.png)
+> 设计原则：AI 负责读散乱文档、跨文件归并与起草证据底稿；数值换算、勾稽校验、盲算与判卷全部由本地代码完成。AI 只能提出候选记录，必须经用户确认后才进入计量。
+
+![证据工作区](docs/screenshots/00-workspace.png)
+
+![首页（单表辅助入口）](docs/screenshots/01-home.png)
 
 ## 它能做什么
 
@@ -13,7 +17,9 @@
 - **交付物**：`outputs/` 下生成 Excel 对比底稿（含复核工单 sheet）、Word 报告、PPT 汇报、Markdown 摘要；差异 > 3pp 自动列复核工单；结果支持网页下载、历史记录回看。
 - **桌面启动**：`ECL计量Agent.exe`（onedir 绿色版）自动选空闲端口（8765–8785）、已启动则直接打开浏览器；服务只监听 `127.0.0.1`。
 
-![字段映射](docs/screenshots/02-prepare.png)
+![回测实验室](docs/screenshots/05-backtest.png)
+
+![字段映射（辅助入口）](docs/screenshots/02-prepare.png)
 
 ![流水线画布与结果](docs/screenshots/03-workbench.png)
 
@@ -23,10 +29,10 @@
 
 ### 方式一：Windows（推荐）
 
-- **安装版（推荐）**：到 [Releases](https://github.com/bigbrother303/ecl-agent/releases) 下载并双击 **`ECL-Agent-Setup-2.1.0.exe`**，按向导安装（无需管理员权限）；完成后自动创建桌面与开始菜单快捷方式，并启动 `ECL计量Agent.exe`。
+- **安装版（推荐）**：到 [Releases](https://github.com/bigbrother303/ecl-agent/releases) 下载并双击 **`ECL-Agent-Setup-3.0.0.exe`**，按向导安装（无需管理员权限）；完成后自动创建桌面与开始菜单快捷方式，并启动 `ECL计量Agent.exe`。
 - **绿色版**：下载 **`ECL-Agent-windows-x64.zip`**，解压后双击 `ECL计量Agent.exe` 即可（免安装，便于放到 U 盘或共享目录）。
 1. 启动后会打开本地页面 `http://127.0.0.1:8765`。
-2. 将 Excel/CSV 文件拖入页面，或点击「载入示例数据」。
+2. 默认进入「证据工作区」：可点击「载入示例工作区」体验表格片段 + 文字标注的 AI 抽取；或切到「单表映射」拖入已整理好的 Excel/CSV（也可点击「载入示例数据」）。
 
 > 未签名 exe 首次运行时可能出现 SmartScreen 或安全软件提示，选择「仍要运行」即可。
 
@@ -64,12 +70,25 @@ pytest -q
 
 ## 使用流程
 
+### A. 证据工作区（默认主入口）
+
+1. **放入证据**：拖入一个或多个片段文件：表格片段（CSV/XLSX）、文字标注（TXT/MD/JSON）、PDF 年报片段（需 `pdftotext`）。也可以点击「载入示例工作区」（`data/workspace_samples/`：账龄片段 CSV + 披露/核销文字标注）。
+2. **AI 抽取候选底稿**：点击「AI 抽取候选底稿」。AI 阅读工作区全部文档，跨文件归并公司-年份，起草候选记录并附来源文件名、定位和原文摘录；本地代码负责单位换算、计提率解析和账龄勾稽，校验不通过或来源缺失的记录标记「需复核」。
+3. **人工确认**：在「证据底稿 · 候选记录」里核对记录、来源和证据摘录，勾选确认通过校验的记录（或「确认全部通过校验的记录」）；确认后的记录才进入下一步。
+4. **开始计量**：点击「用已确认底稿开始计量」，后面仍是 Agent A→B→C 确定性流水线、实时画布、结果表与交付物下载。证据底稿里提供的披露值/核销额会作为输入提供值参与 C 阶段对比（`disclosed_source='input'`），并优先于预置参考数据。
+
+### B. 单表映射（辅助入口）
+
 1. **拖入表格 / 示例数据**：后端自动读 sheet、猜表头行、识别单位和字段；页面显示「已识别 N 行、跳过 M 行」与逐字段来源。
-2. **检查映射**：左侧可改 sheet、表头行、金额单位、默认年份、14 个字段对应列（含 `3年以上合并` 档）；右侧预览标准化后的数据与缺失项提示。必需项 = 应收账款合计 + 六档齐全（或 1年以内/1-2年/2-3年/3年以上合并四档）。
+2. **检查映射**：左侧可改 sheet、表头行、金额单位、计提率写法、默认年份、14 个字段对应列（含 `3年以上合并` 档）；右侧预览标准化后的数据与缺失项提示。必需项 = 应收账款合计 + 六档齐全（或 1年以内/1-2年/2-3年/3年以上合并四档）。
 3. **开始计量**：画布实时展示 A→B→C→交付物 的状态与数据流；完成后出现结果表、统计卡片、提示与下载按钮。
 4. **查看/下载**：点节点看明细；或点「打开输出文件夹」直接拿到 `outputs/` 下的文件。
 
-### 任意表怎么被读懂（两套机制 + 人工兜底）
+### C. 回测实验室
+
+点击顶部「回测实验室」，选择起始/结束年份并运行。页面展示当前口径的样本数、M0 平均绝对误差、历史均值基准 MAE、行业均值差异、M0 与披露值相关系数、前瞻因子显著/回退样本数、分年度表现与个股明细。说明：前瞻因子已加显著性门槛，当前样本斜率不显著时回退 1.0（M1=M0），因此不与历史研究里未加门槛的 MAE −21.7% 混用。
+
+### 单表任意表怎么被读懂（两套机制 + 人工兜底）
 
 - **AI 语义映射**：把每个 sheet 前 12 行原始网格 + 列统计发给你配置的模型，要求返回严格的 JSON 映射（sheet/表头行/单位/字段列/跳过行）。对不支持的 `response_format` 服务自动去掉该参数重试一次；AI 结果缺必需字段时自动回退规则。
 - **内置规则兜底**：中英文表头正则（含账龄、应收账款合计、披露计提率、实际核销、代码/名称/年份）、单位词识别、合计行识别、多 sheet 打分选表；不联网也能处理常见中英文报表。
@@ -97,17 +116,22 @@ ecl-agent/
 │  ├─ desktop.py        桌面启动入口（自动端口、打开浏览器、错误弹窗/日志）
 │  └─ server.py         本地 HTTP 服务（127.0.0.1，静态页面 + API + SSE）
 ├─ core/
+│  ├─ workspace.py      证据工作区：文档读取、AI 证据抽取、候选合并与校验
+│  ├─ backtest.py       盲算回测实验室（滚动年度指标）
 │  ├─ pipeline.py       A→B→C 流水线、字段标准化、事件回调
 │  ├─ smart_ingest.py   任意 Excel/CSV 读取、规则/AI 映射、单位/年份/比率解析
 │  ├─ ecl_core_std.py   纯 Python 计算内核（OLS、损失率、中位数）
 │  └─ report_gen.py     Excel/Word/PPT/Markdown/复核工单
 ├─ web/                 index.html / style.css / app.js（无前端框架、无外部 CDN）
-├─ data/                35 家历史账龄库、核销标签、宏观时序、判分参考（公开年报披露值）、输入模板；答案册_v1.4.1.xlsx 为研究归档（不打包进应用）
+├─ data/                35 家历史账龄库、核销标签、宏观时序、判分参考（公开年报披露值）、输入模板、workspace_samples 示例工作区；答案册_v1.4.1.xlsx 为研究归档（不打包进应用）
 ├─ docs/                方法契约、汇报稿、测试记录、优化建议、截图
 ├─ tests/               pytest 自动化测试 + 数值金标准 golden.json（含 legacy M0 校验）
-├─ scripts/package.py   Windows 绿色 zip 打包
+├─ assets/              应用图标（icon.ico / icon.png / icon.svg）
+├─ installer/           Inno Setup Windows 安装包脚本
+├─ scripts/             Windows zip / Linux tar.gz 打包、package.py / package_linux.py
+├─ LICENSE              MIT 许可证
 ├─ ECL-Agent.spec       PyInstaller onedir 构建配置
-└─ .github/workflows/build.yml   测试 + Windows exe 构建 + 冒烟测试 + artifact
+└─ .github/workflows/build.yml   测试 + Windows/Linux 构建 + 安装包冒烟 + 多平台 Release
 ```
 
 ## 测试与验证
@@ -116,7 +140,7 @@ ecl-agent/
 pytest -q
 ```
 
-覆盖：数值金标准回归（模板 4 行 + 历史 163 个数字年份行；M0 等字段 legacy 校验与老版本一致，前瞻因子按显著性修复后更新金标准，见 `tests/golden.json`）、前瞻因子显著性门槛、2000 行缓存性能、2026H1 半年报年份、非标准中文表头/英文表头/合并档/元与万元/计提率 auto·decimal·percent/CSV 编码、手动映射、AI mock 请求与重试/回退/跨域名重定向保护、API Key 不回显与 Host/Origin 校验、文件上传与路径穿越/跨站拦截、SSE 流水线事件顺序、下载与历史、报告与工单、桌面端口辅助。方法契约见 [docs/Agent提示词与工作流契约.md](docs/Agent提示词与工作流契约.md)。详见 [docs/测试与验证记录.md](docs/测试与验证记录.md)。
+覆盖：数值金标准回归（模板 4 行 + 历史 163 个数字年份行；M0 等字段 legacy 校验与老版本一致，前瞻因子按显著性修复后更新金标准，见 `tests/golden.json`）、前瞻因子显著性门槛、2000 行缓存性能、2026H1 半年报年份、非标准中文表头/英文表头/合并档/元与万元/计提率 auto·decimal·percent/CSV 编码、手动映射、证据工作区（文档解析、规则/AI 抽取、来源校验、合并去重、确认后计量、`prefer_input` 优先使用证据披露值、`ECL_ANSWER_KEY` 外部文件）、回测实验室指标与 API、AI mock 请求与重试/回退/跨 origin 重定向保护、API Key 不回显与 Host/Origin 校验、文件上传与路径穿越/跨站拦截、SSE 流水线事件顺序、下载与历史、报告与工单、桌面端口辅助。本地 `pytest` 当前 **75 passed**；方法契约见 [docs/Agent提示词与工作流契约.md](docs/Agent提示词与工作流契约.md)，详见 [docs/测试与验证记录.md](docs/测试与验证记录.md)。详见 [docs/测试与验证记录.md](docs/测试与验证记录.md)。
 
 **与老版本的行为差异**：
 1. 修复老版本遇到 `2026H1` 时 `int('2026H1')` 崩溃的问题；
@@ -125,7 +149,9 @@ pytest -q
 
 ## 已知限制（诚实版）
 
-- 这是本地工具，不是多用户服务：没有账号体系，服务只绑定 `127.0.0.1`，请勿直接暴露到公网。
+- 这是本地工具，不是多用户服务：没有账号体系，服务只绑定 `127.0.0.1`，请勿直接暴露到公网。工作区 AI 抽取质量取决于所配置模型；本地已验证 `Qwen4-35B-A3B-SC117-NVFP4` 可正确跨文件抽取示例工作区，但推理引擎未随安装包打包（需自行提供 OpenAI 兼容服务）。
+- PDF 片段解析依赖系统 `pdftotext`；没有该命令的环境会提示改用 TXT/CSV/XLSX 片段。
+- 工作区候选记录需人工确认；规则兜底只可靠处理结构化表格片段，复杂文字标注应配置 AI 或改用单表映射。
 - Windows exe 未做代码签名，SmartScreen/杀毒误报需要用户手动放行；企业内分发建议自签名或做代码签名。
 - Word 报告优先用 `python-docx` 生成；没装时自动切换到内置纯标准库 OOXML 生成器（已验证 Word/LibreOffice/pandoc 可打开），不会再出现「Word 报告未生成」。PPT 报告依赖 `python-pptx`；官方 Windows 构建已包含 `python-docx` 与 `python-pptx`。
 - 判分参考数据仅覆盖研究样本 35 家公司（2021–2026H1）；其他公司只能走自身多年迁徙/行业回退，或使用表内自带披露值对比。`data/判分参考_公司披露值.csv` 来自公开年报、随仓库公开用于对比，不是保密文件；A/B 隔离是代码契约而非操作系统隔离。严格盲测可用环境变量 `ECL_ANSWER_KEY` 指向仓库外文件。
@@ -149,7 +175,7 @@ pip install -r requirements.txt pyinstaller
 pyinstaller --noconfirm --clean ECL-Agent.spec
 python scripts/package.py
 # 产物：dist\ECL-Agent-windows-x64.zip
-# 安装包（需 Inno Setup 6）：ISCC.exe installer\ecl-agent.iss → dist\ECL-Agent-Setup-2.1.0.exe
+# 安装包（需 Inno Setup 6）：ISCC.exe installer\ecl-agent.iss → dist\ECL-Agent-Setup-3.0.0.exe
 ```
 
 本地 Linux 构建：
