@@ -30,7 +30,13 @@
 
 > 未签名 exe 首次运行时可能出现 SmartScreen 或安全软件提示，选择「仍要运行」即可。
 
-### 方式二：从源码运行
+### 方式二：Linux 绿色版
+
+1. 从 [Releases](https://github.com/bigbrother303/ecl-agent/releases) 下载 **`ECL-Agent-linux-x64.tar.gz`**。
+2. 解压后进入 `ECL计量Agent/`，执行 `./ECL计量Agent` 或 `./启动.sh`（服务只监听 `127.0.0.1:8765`，需要系统有浏览器）。
+3. 输出文件在解压目录的 `outputs/` 下；没有图形界面的服务器可用 `./ECL计量Agent --no-browser`，再用浏览器访问页面。
+
+### 方式三：从源码运行
 
 ```bash
 python -m pip install -r requirements.txt
@@ -129,9 +135,11 @@ pytest -q     # 53 passed
 - 盲算回测：盲算 M0 与公司自披露综合计提率的截面相关性 0.83–0.94；公平增量回测中 MAE 从 0.407pp 降至 0.319pp（−21.7%），逐公司改善比例 44.9%，宏观前瞻因子显著性不足。
 - 因此产品把 M0/M1/历史均值/行业均值并列展示，定位为**辅助复核与差异定位工具**，不宣称替代公司财务判断。
 
-## 构建 Windows 绿色版
+## 构建绿色版（Windows / Linux）
 
-GitHub Actions 在每次 push / PR 时自动跑测试；测试通过后由 `windows-latest` 构建 onedir 并上传 artifact。本地 Windows 构建：
+GitHub Actions 在每次 push / PR 时自动跑测试；测试通过后分别由 `windows-latest` 和 `ubuntu-latest` 构建 onedir，并上传 artifact；推送 `v*` tag 时自动把两个平台的包发布到同一个 GitHub Release。
+
+本地 Windows 构建：
 
 ```powershell
 pip install -r requirements.txt pyinstaller
@@ -140,4 +148,13 @@ python scripts/package.py
 # 产物：dist\ECL-Agent-windows-x64.zip
 ```
 
-构建说明：不包含 Langflow / LangChain；PyInstaller 关闭 UPX 以降低杀毒误报；`datas` 把 `web/data/docs` 打进 `_internal`，exe 同级的 `outputs/` 与 `logs/` 为可写工作目录。
+本地 Linux 构建：
+
+```bash
+python -m pip install -r requirements.txt pyinstaller
+pyinstaller --noconfirm --clean ECL-Agent.spec
+python scripts/package_linux.py
+# 产物：dist/ECL-Agent-linux-x64.tar.gz
+```
+
+构建说明：不包含 Langflow / LangChain；PyInstaller 关闭 UPX 以降低误报；`datas` 把 `web/data/docs` 打进 `_internal`，同级的 `outputs/` 与 `logs/` 为可写工作目录。Linux 包内附带 `启动.sh`，并保留可执行权限。
