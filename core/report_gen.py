@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import zipfile
 from datetime import datetime
 from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape
 
 import pandas as pd
 
@@ -28,6 +30,103 @@ def _fmt_row(r: dict) -> dict:
         '次年实际核销(千元)': r['actual_writeoff'],
         '披露出处页码': r['disclosed_page'],
     }
+
+
+def _docx_text(text) -> str:
+    s = str(text if text is not None else '')
+    # 去掉 XML 1.0 不允许的控制字符
+    s = ''.join(ch for ch in s if ch in '\t\n\r' or ord(ch) >= 0x20)
+    return xml_escape(s)
+
+
+def _docx_para(text, *, bold=False, size=None, before=0, after=80, indent=None) -> str:
+    rpr = ''
+    if bold or size:
+        rpr = '<w:rPr>' + ('<w:b/>' if bold else '') + (f'<w:sz w:val="{size}"/>' if size else '') + '</w:rPr>'
+    ppr = f'<w:pPr><w:spacing w:before="{before}" w:after="{after}"/>' + (f'<w:ind w:left="{indent}"/>' if indent else '') + '</w:pPr>'
+    parts = []
+    for i, line in enumerate(str(text if text is not None else '').split('\n')):
+        if i:
+            parts.append('<w:r><w:br/></w:r>')
+        parts.append(f'<w:r>{rpr}<w:t xml:space="preserve">{_docx_text(line)}</w:t></w:r>')
+    return f'<w:p>{ppr}{"".join(parts)}</w:p>'
+
+
+def _docx_table(headers: list[str], rows: list[list], *, widths: list[int] | None = None) -> str:
+    border = ('<w:tblBorders>' + ''.join(
+        f'<w:{edge} w:val="single" w:sz="4" w:space="0" w:color="A6A6A6"/>'
+        for edge in ('top', 'left', 'bottom', 'right', 'insideH', 'insideV')) + '</w:tblBorders>')
+    grid = ''
+    if widths:
+        grid = '<w:tblGrid>' + ''.join(f'<w:gridCol w:w="{w}"/>' for w in widths) + '</w:tblGrid>'
+    out = [f'<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/>{border}</w:tblPr>{grid}']
+    def cell(text, bold=False, shade=None, width=None):
+        tcpr = '<w:tcPr>' + (f'<w:tcW w:w="{width}" w:type="dxa"/>' if width else '') + (
+            f'<w:shd w:val="clear" w:color="auto" w:fill="{shade}"/>' if shade else '') + '</w:tcPr>'
+        return f'<w:tc>{tcpr}{_docx_para(text, bold=bold, size=18, after=20)}</w:tc>'
+    out.append('<w:tr>' + ''.join(cell(h, bold=True, shade='D9EAF7', width=(widths[i] if widths else None))
+                                 for i, h in enumerate(headers)) + '</w:tr>')
+    for row in rows:
+        out.append('<w:tr>' + ''.join(cell(v, width=(widths[i] if widths else None))
+                                     for i, v in enumerate(row)) + '</w:tr>')
+    out.append('</w:tbl>')
+    return ''.join(out)
+
+
+def _write_docx_stdlib(results: list[dict], orders: list[dict], docx_path: Path) -> None:
+    """不依赖 python-docx 的最小 OOXML 生成器（本机无 python-docx 或安装失败时兜底）。
+
+    用 zipfile + XML 手写 WordprocessingML，Word / WPS / LibreOffice 均可打开。
+    """
+    pct = lambda v: f'{v*100:.2f}%' if isinstance(v, (int, float)) else '—'
+    body = [_docx_para('工程机械行业应收账款 ECL 自动化计量报告', bold=True, size=32, after=160),
+            _docx_para(f'生成时间：{datetime.now():%Y-%m-%d %H:%M:%S}　有效样本：{len(results)} 个公司-期', size=20, after=120),
+            _docx_para('一、模型 vs 平均值 vs 真实答案', bold=True, size=26, before=120, after=100)]
+    if results:
+        rows = []
+        for r in results:
+            diff = r['diff_m0_vs_disclosed_pp']
+            rows.append([r['name'], str(r['year']), pct(r['m0_rate']), pct(r['disclosed_rate']),
+                         f'{diff:+.2f}' if diff is not None else '—', pct(r['hist_mean_rate'])])
+        body.append(_docx_table(['公司', '年份', '盲算M0', '公司自披露', 'M0−披露(pp)', '历史均值基准'], rows,
+                                widths=[2000, 900, 1200, 1300, 1300, 1300]))
+    else:
+        body.append(_docx_para('本次没有有效结果。', size=20))
+    body.append(_docx_para('二、复核工单（模拟）', bold=True, size=26, before=160, after=100))
+    if orders:
+        for o in orders:
+            body.append(_docx_para(f"• {o.get('公司', '')} {o.get('年份', '')}：{o.get('问题', '')} → {o.get('建议', '')}（{o.get('状态', '')}）", size=20, after=60))
+    else:
+        body.append(_docx_para('无超过阈值的异常项。', size=20))
+    body.append(_docx_para('三、口径与方法说明', bold=True, size=26, before=160, after=100))
+    for s in ['盲算 M0：账龄迁徙率法，仅使用账龄余额与历史迁徙，不读取公司披露。',
+              '盲算 M1：M0 × OLS 前瞻因子；样本年度不足 3 个时自动回退为 1.0。',
+              '历史均值基准：公司截至评估年末的历史平均实际核销率。',
+              '行业平均基准：同年全样本公司自披露综合计提率的均值（仅判卷阶段使用）。',
+              '综合计提率（存量、全周期）与次年实际核销率（流量、单年）口径不同，不可直接相减。']:
+        body.append(_docx_para('• ' + s, size=20, after=60))
+    sect = ('<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>'
+            '<w:pgMar w:top="1440" w:right="1200" w:bottom="1440" w:left="1200" '
+            'w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>')
+    document = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                '<w:body>' + ''.join(body) + sect + '</w:body></w:document>')
+    content_types = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                     '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                     '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                     '<Default Extension="xml" ContentType="application/xml"/>'
+                     '<Override PartName="/word/document.xml" '
+                     'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+                     '</Types>')
+    rels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+            'Target="word/document.xml"/></Relationships>')
+    with zipfile.ZipFile(docx_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr('[Content_Types].xml', content_types)
+        zf.writestr('_rels/.rels', rels)
+        zf.writestr('word/document.xml', document)
 
 
 def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts: str) -> dict:
@@ -111,7 +210,7 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
               '3. 前瞻 OLS 样本年度点少时统计不显著，自动回退为因子 1.0。']
     md_path.write_text('\n'.join(lines), encoding='utf-8')
 
-    # Word
+    # Word：优先用 python-docx（样式更丰富）；本机没有时用内置 OOXML 生成器兜底，保证 Word 报告始终产出
     docx_path = out_dir / f'ECL对比报告_{ts}.docx'
     try:
         from docx import Document
@@ -146,8 +245,11 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
                   '综合计提率（存量、全周期）与次年实际核销率（流量、单年）口径不同，不可直接相减。']:
             doc.add_paragraph(s, style='List Bullet')
         doc.save(docx_path)
-    except Exception as e:
-        docx_path = None
+    except Exception:
+        try:
+            _write_docx_stdlib(results, orders, docx_path)
+        except Exception:
+            docx_path = None
 
     # PPT
     pptx_path = out_dir / f'ECL汇报_{ts}.pptx'

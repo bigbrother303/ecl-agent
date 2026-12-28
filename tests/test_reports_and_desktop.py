@@ -22,8 +22,15 @@ def test_reports_contents_and_work_orders(tmp_path):
                                                    'year': '2024', 'error': '账龄分档不完整'}],
                                       tmp_path / 'out', '20260101_000000')
     assert set(outs) == {'excel', 'markdown', 'docx', 'pptx'}
-    for k in ('excel', 'markdown'):
+    for k in ('excel', 'markdown', 'docx'):
         assert Path(outs[k]).is_file(), k
+    import zipfile
+    with zipfile.ZipFile(outs['docx']) as zf:
+        assert 'word/document.xml' in zf.namelist()
+        doc_xml = zf.read('word/document.xml').decode('utf-8')
+        assert '中联重科' in doc_xml and '工程机械行业应收账款' in doc_xml
+        from xml.etree import ElementTree as ET
+        ET.fromstring(doc_xml)
     df = pd.read_excel(outs['excel'], sheet_name='对比结果')
     assert len(df) == len(results)
     for col in ['股票代码', '公司', '年份', '盲算M0(%)', '公司自披露(%)', 'M0与披露差(pp)', '历史均值基准(%)', '行业平均(%)']:
@@ -41,7 +48,7 @@ def test_reports_contents_and_work_orders(tmp_path):
 
 def test_reports_empty_and_missing_disclosure(tmp_path):
     outs = report_gen.generate_reports([], [], tmp_path / 'out', '20260101_000001')
-    assert Path(outs['excel']).is_file() and Path(outs['markdown']).is_file()
+    assert Path(outs['excel']).is_file() and Path(outs['markdown']).is_file() and Path(outs['docx']).is_file()
     md = Path(outs['markdown']).read_text(encoding='utf-8')
     assert '有效样本：0' in md
 
@@ -80,3 +87,22 @@ def test_desktop_port_and_instance_helpers(api_server):
     # 已运行的本应用端口可被识别
     assert desktop._is_our_app(api_server['port']) is True
     assert desktop._is_our_app(1) is False
+
+
+def test_docx_stdlib_fallback_writes_valid_ooxml(tmp_path):
+    """不依赖 python-docx 的内置兜底生成器：任何环境都能产出可打开的 .docx。"""
+    path = tmp_path / 'fallback.docx'
+    report_gen._write_docx_stdlib(
+        [{'name': '测试公司', 'year': '2024', 'm0_rate': 0.2, 'disclosed_rate': None,
+          'diff_m0_vs_disclosed_pp': None, 'hist_mean_rate': None}],
+        [{'公司': '测试公司', '年份': '2024', '问题': '差异超阈值', '建议': '复核', '状态': '待复核'}],
+        path,
+    )
+    import zipfile
+    from xml.etree import ElementTree as ET
+    with zipfile.ZipFile(path) as zf:
+        names = set(zf.namelist())
+        assert {'[Content_Types].xml', '_rels/.rels', 'word/document.xml'} <= names
+        xml = zf.read('word/document.xml').decode('utf-8')
+        ET.fromstring(xml)
+        assert '测试公司' in xml and '差异超阈值' in xml and '—' in xml

@@ -121,6 +121,7 @@ def test_reports_pipeline_generates_outputs_and_warnings(tmp_path, sample_templa
     outs = r['outputs']
     assert outs['excel'] and Path(outs['excel']).exists()
     assert outs['markdown'] and Path(outs['markdown']).exists()
+    assert outs['docx'] and Path(outs['docx']).exists()
     import importlib.util
     if importlib.util.find_spec('pptx'):
         assert outs['pptx'] and Path(outs['pptx']).exists()
