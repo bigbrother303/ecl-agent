@@ -25,7 +25,8 @@
 
 ## 0.1 证据工作区（主入口，v3.0.0）
 
-- 入口：`core/workspace.py`；文档读取支持 `.xlsx/.xlsm/.xls/.csv/.txt/.md/.json/.pdf`（PDF 使用 `pdftotext`）。
+- 入口：`core/workspace.py`；文档读取支持 `.xlsx/.xlsm/.xls/.csv/.txt/.md/.json/.pdf/.png/.jpg/.jpeg/.webp`（文本层 PDF 用 `pdftotext`；扫描/无文本层 PDF 用 `pdftoppm` 渲染前 4 页为 PNG；图片直接作为视觉输入）。
+- 视觉通道：若工作区含图片或扫描 PDF 页面，`_chat` 会构造 OpenAI 兼容多模态消息（`content` 为 `[{type:text}, {type:image_url, image_url.url:"data:image/png;base64,..."}]`）；每次最多 8 张图，单图上限约 12MB，PDF 最多渲染 4 页。模型需支持 `image_url` 视觉输入；纯文本模型会失败并回退规则/提示。文本层 PDF 优先走文本提取。
 - AI 权限：读取当前工作区上传的全部文档、跨文件归并公司-年份、按契约输出候选记录；候选必须带 `source_file/source_locator/evidence_quote/confidence`；不访问工作区外路径，不执行代码或系统命令。AI 不直接写正式底稿，候选记录 `confirmed=False`，用户确认后才可用。
 - 本地校验：来源文件必须属于当前工作区；金额按记录 `unit` 统一换算为千元；计提率按 `rate_unit`（`auto/decimal/percent`）归一为小数；六档/四档勾稽容差 ±2 千元；校验不通过或来源缺失标记 `needs_review`。
 - 在线修正：单条候选记录可编辑字段（金额按千元、计提率按小数）后重新校验，确认状态会重置；也可删除单条候选记录。

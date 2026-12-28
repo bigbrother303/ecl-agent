@@ -8,11 +8,13 @@
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
 import shutil
 import subprocess
+import tempfile
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -22,7 +24,13 @@ import pandas as pd
 from . import smart_ingest as si
 from .pipeline import _norm_code, _norm_year, _year_int
 
-ALLOWED_SUFFIXES = ('.xlsx', '.xlsm', '.xls', '.csv', '.txt', '.md', '.json', '.pdf')
+ALLOWED_SUFFIXES = ('.xlsx', '.xlsm', '.xls', '.csv', '.txt', '.md', '.json', '.pdf',
+                    '.png', '.jpg', '.jpeg', '.webp')
+IMAGE_SUFFIXES = ('.png', '.jpg', '.jpeg', '.webp')
+IMAGE_MIME = {'.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp'}
+MAX_IMAGES = 8
+MAX_IMAGE_BYTES = 12 * 1024 * 1024
+MAX_PDF_VISION_PAGES = 4
 AMOUNT_FIELDS = ['ar_total', 'age_1y', 'age_1_2y', 'age_2_3y', 'age_3_4y', 'age_4_5y', 'age_5py',
                  'age_3py_merged', 'actual_writeoff']
 FIELD_KEYS = ['code', 'name', 'year', 'ar_total', 'age_1y', 'age_1_2y', 'age_2_3y', 'age_3_4y',
@@ -82,7 +90,9 @@ def _pdf_payload(path: Path) -> dict:
             break
         parts.append(chunk)
         used += len(chunk)
-    return {'kind': 'pdf', 'text': ''.join(parts), 'pages': len(pages), 'truncated': used >= MAX_TEXT_CHARS}
+    text_out = ''.join(parts)
+    return {'kind': 'pdf', 'text': text_out, 'pages': len(pages), 'truncated': used >= MAX_TEXT_CHARS,
+            'scanned': len(text_out.strip()) < 40}
 
 
 def read_document(path: str | Path, display_name: str | None = None) -> dict:
@@ -107,6 +117,10 @@ def read_document(path: str | Path, display_name: str | None = None) -> dict:
     elif suffix == '.pdf':
         payload = _pdf_payload(p)
         base.update(payload)
+    elif suffix in IMAGE_SUFFIXES:
+        if len(data) > MAX_IMAGE_BYTES:
+            raise ValueError('图片过大（上限 12MB）：' + name)
+        base.update({'kind': 'image', 'suffix': suffix})
     else:
         text = _decode_bytes(data).strip()
         if len(text) > MAX_TEXT_CHARS:
@@ -119,6 +133,10 @@ def read_document(path: str | Path, display_name: str | None = None) -> dict:
 def doc_for_prompt(doc: dict, path: Path) -> dict:
     """给模型的紧凑文档表示（绝不包含本地绝对路径）。"""
     item = {'filename': doc['display_name'], 'kind': doc.get('kind')}
+    if doc.get('kind') == 'image':
+        return {'filename': doc['display_name'], 'kind': 'image', 'note': '图片内容见多模态图像输入，请引用该文件名'}
+    if doc.get('kind') == 'pdf' and doc.get('scanned'):
+        return {'filename': doc['display_name'], 'kind': 'pdf', 'note': '扫描/无文本层 PDF，页面图像见多模态输入，请用“文件名 第N页”引用'}
     if doc.get('kind') == 'table':
         sheets = doc.get('sheets') or []
         if not sheets:
@@ -172,7 +190,28 @@ SYSTEM_PROMPT = """你是应收账款 ECL 证据抽取 Agent。用户会给你�
 }"""
 
 
-def _chat(settings: dict, docs_payload: list[dict]) -> dict:
+def _render_pdf_images(path: Path, max_pages: int = MAX_PDF_VISION_PAGES) -> list[tuple[int, bytes]]:
+    """用 pdftoppm 把 PDF 前若干页渲染成 PNG（仅用于扫描件/无文本层 PDF 的视觉通道）。"""
+    exe = shutil.which('pdftoppm')
+    if not exe:
+        raise ValueError('当前环境没有 pdftoppm，无法渲染扫描 PDF；请上传图片或文本片段')
+    pages = []
+    with tempfile.TemporaryDirectory(prefix='ecl_pdfimg_') as td:
+        prefix = str(Path(td) / 'page')
+        cmd = [exe, '-png', '-r', '110', '-scale-to', '1600', '-f', '1', '-l', str(max_pages), str(path), prefix]
+        proc = subprocess.run(cmd, capture_output=True, timeout=60)
+        if proc.returncode != 0:
+            raise ValueError('PDF 页面渲染失败：' + (proc.stderr or b'').decode('utf-8', 'replace')[:160])
+        files = sorted(Path(td).glob('page*.png'))
+        for i, f in enumerate(files, 1):
+            data = f.read_bytes()
+            if len(data) > MAX_IMAGE_BYTES:
+                continue
+            pages.append((i, data))
+    return pages
+
+
+def _chat(settings: dict, docs_payload: list[dict], images: list[dict] | None = None) -> dict:
     base_url = (settings.get('ai_base_url') or '').strip()
     api_key = (settings.get('ai_api_key') or '').strip()
     model = (settings.get('ai_model') or '').strip()
@@ -189,10 +228,20 @@ def _chat(settings: dict, docs_payload: list[dict]) -> dict:
         used += len(s)
     user_msg = ('工作区文档如下（JSON，按文件给出）：\n' + json.dumps(trimmed, ensure_ascii=False)
                 + '\n\n请按要求输出 JSON。')
+    if images:
+        labels = '\n'.join('- ' + str(im.get('label') or im.get('filename')) for im in images)
+        user_msg += ('\n\n以下多模态图像属于上述文件（请用其中的文件名/页码作为 source_file 与 source_locator）：\n' + labels)
+        content = [{'type': 'text', 'text': user_msg}]
+        for im in images:
+            content.append({'type': 'image_url', 'image_url': {
+                'url': f"data:{im['mime']};base64,{im['b64']}"}})
+        user_content = content
+    else:
+        user_content = user_msg
     payload = {
         'model': model, 'temperature': 0,
         'messages': [{'role': 'system', 'content': SYSTEM_PROMPT},
-                     {'role': 'user', 'content': user_msg}],
+                     {'role': 'user', 'content': user_content}],
     }
     data = si._post_json(si._chat_url(base_url), api_key, payload, timeout=120, with_json_format=True)
     try:
@@ -297,6 +346,9 @@ def heuristic_extract(docs: list[dict], doc_paths: dict[str, Path]) -> dict:
                     unresolved.append({'source_file': doc['display_name'], 'reason': '表格中未识别出有效数据行'})
             except Exception as e:  # noqa: BLE001
                 unresolved.append({'source_file': doc['display_name'], 'reason': f'表格解析失败：{e}'})
+        elif doc.get('kind') == 'image' or (doc.get('kind') == 'pdf' and doc.get('scanned')):
+            unresolved.append({'source_file': doc['display_name'],
+                               'reason': '图片/扫描 PDF 需要支持视觉的多模态模型；未配置 AI 或 AI 调用失败时会走规则兜底'})
         elif doc.get('kind') in ('text', 'pdf'):
             text = doc.get('text', '')
             if not text and path.exists():
@@ -551,15 +603,49 @@ def extract_workspace(docs: list[dict], doc_paths: dict[str, Path], settings: di
     if ai_ready:
         try:
             payload_docs = []
+            images = []
             for i, d in enumerate(docs, 1):
                 if d['display_name'] not in doc_paths:
                     continue
+                pth = doc_paths[d['display_name']]
                 emit('read_doc', current=i, total=len(docs),
                      message=f'读取文档 {i}/{len(docs)}：{d["display_name"]}')
-                payload_docs.append(doc_for_prompt(d, doc_paths[d['display_name']]))
+                if d.get('kind') == 'image':
+                    raw = pth.read_bytes()
+                    if len(images) < MAX_IMAGES:
+                        images.append({'filename': d['display_name'], 'label': d['display_name'],
+                                       'mime': IMAGE_MIME.get(d.get('suffix', ''), 'image/png'),
+                                       'b64': base64.b64encode(raw).decode('ascii')})
+                        payload_docs.append(doc_for_prompt(d, pth))
+                    else:
+                        unresolved.append({'source_file': d['display_name'],
+                                           'reason': f'图像数量超过 {MAX_IMAGES} 张上限，未发送给模型'})
+                    continue
+                if d.get('kind') == 'pdf' and d.get('scanned'):
+                    emit('render_pdf', current=i, total=len(docs),
+                         message=f'扫描 PDF 第 {i}/{len(docs)} 个：渲染页面图像…')
+                    pages = _render_pdf_images(pth)
+                    if not pages:
+                        unresolved.append({'source_file': d['display_name'], 'reason': '扫描 PDF 未能渲染出页面图像'})
+                        continue
+                    for page_no, raw in pages:
+                        if len(images) >= MAX_IMAGES:
+                            unresolved.append({'source_file': d['display_name'],
+                                               'reason': f'PDF 渲染页数超过图像上限（{MAX_IMAGES} 张），其余页面未送入模型'})
+                            break
+                        images.append({'filename': d['display_name'],
+                                       'label': f'{d["display_name"]} 第 {page_no} 页',
+                                       'mime': 'image/png', 'b64': base64.b64encode(raw).decode('ascii')})
+                    payload_docs.append(doc_for_prompt(d, pth))
+                    continue
+                payload_docs.append(doc_for_prompt(d, pth))
             model = settings.get('ai_model') or ''
-            emit('ai_request', message=f'AI（{model}）正在阅读 {len(payload_docs)} 个文档并抽取证据…')
-            obj = _chat(settings, payload_docs)
+            emit('ai_request', message=f'AI（{model}）正在阅读 {len(payload_docs)} 个文档'
+                                       + (f' + {len(images)} 张图像' if images else '') + ' 并抽取证据…')
+            if images:
+                obj = _chat(settings, payload_docs, images=images)
+            else:
+                obj = _chat(settings, payload_docs)
             emit('ai_parse', message='AI 已返回候选结果，开始本地校验与合并…')
             raw_records = obj.get('records') if isinstance(obj.get('records'), list) else []
             unresolved = obj.get('unresolved') if isinstance(obj.get('unresolved'), list) else []

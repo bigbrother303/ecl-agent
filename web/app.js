@@ -1522,7 +1522,7 @@
       <div class="ws-doc-row">
         <span class="ws-doc-kind">${esc((d.suffix || '').replace('.', '').toUpperCase() || d.kind)}</span>
         <span class="ws-doc-name" title="${esc(d.display_name)}">${esc(d.display_name)}</span>
-        <span class="ws-doc-meta">${d.kind === 'pdf' ? 'PDF' : d.kind === 'table' ? '表格' : '文本'} · ${fmtBytes(d.size)}</span>
+        <span class="ws-doc-meta">${d.kind === 'pdf' ? (d.scanned ? '扫描PDF' : 'PDF') : d.kind === 'table' ? '表格' : d.kind === 'image' ? '图片' : '文本'} · ${fmtBytes(d.size)}</span>
       </div>`).join('');
     $('#btnWsExtract').disabled = !docs.length;
     $('#btnWsExtract').textContent = hasAI() ? 'AI 抽取候选底稿' : '抽取候选底稿（规则兜底）';

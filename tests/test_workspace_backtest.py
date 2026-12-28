@@ -311,3 +311,74 @@ def test_workspace_ai_sse_end_to_end_with_mock_chat(api_server, monkeypatch):
     assert r['ar_total'] == pytest.approx(28874158.02, rel=1e-6)
     assert r['disclosed_comp_rate'] == pytest.approx(0.151224, abs=1e-6)
     assert r['status'] == 'ready', r['issues']
+
+
+TINY_PNG = __import__('base64').b64decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z1x8AAAAASUVORK5CYII=')
+
+
+def test_image_document_and_vision_channel(tmp_path, monkeypatch):
+    img = tmp_path / '标注截图.png'
+    img.write_bytes(TINY_PNG)
+    doc = ws.read_document(img, '标注截图.png')
+    assert doc['kind'] == 'image' and doc['suffix'] == '.png'
+    captured = {}
+
+    def fake_chat(settings, docs_payload, images=None):
+        captured['docs'] = docs_payload
+        captured['images'] = images
+        return {'records': [{
+            'code': '688001', 'name': '视觉公司', 'year': '2024', 'unit': '千元',
+            'ar_total': 1000, 'age_1y': 600, 'age_1_2y': 200, 'age_2_3y': 100,
+            'age_3_4y': 50, 'age_4_5y': 30, 'age_5py': 20,
+            'disclosed_comp_rate': '12%', 'rate_unit': 'percent',
+            'source_file': '标注截图.png', 'source_locator': '图片整体',
+            'evidence_quote': '视觉公司 2024 应收账款合计 1000', 'confidence': 0.86,
+        }], 'unresolved': [], 'summary': 'vision test'}
+
+    monkeypatch.setattr(ws, '_chat', fake_chat)
+    settings = {'ai_base_url': 'http://mock/v1', 'ai_api_key': 'k', 'ai_model': 'vision-model'}
+    res = ws.extract_workspace([doc], {'标注截图.png': img}, settings)
+    assert res['mode'] == 'ai' and len(res['records']) == 1
+    assert captured['images'] and captured['images'][0]['filename'] == '标注截图.png'
+    assert captured['images'][0]['mime'] == 'image/png'
+    assert 'data:image/png;base64,' not in captured['docs'][0].get('note', '')
+    r = res['records'][0]
+    assert r['name'] == '视觉公司' and r['disclosed_comp_rate'] == pytest.approx(0.12)
+    # 未配置 AI 时图片提示需要视觉模型，不会伪装成已解析
+    res2 = ws.extract_workspace([doc], {'标注截图.png': img}, {})
+    assert res2['mode'] == 'rules' and res2['unresolved']
+    assert any('视觉' in u['reason'] for u in res2['unresolved'])
+
+
+def test_scanned_pdf_uses_rendered_page_images(tmp_path, monkeypatch):
+    pdf = tmp_path / '扫描年报.pdf'
+    pdf.write_bytes(b'%PDF-1.4\n% fake\n')
+    doc = {'file_id': 'f1', 'display_name': '扫描年报.pdf', 'suffix': '.pdf', 'kind': 'pdf',
+           'size': 20, 'sha256': 'x', 'uploaded_at': 'now', 'scanned': True, 'stored': 'stored.pdf'}
+    captured = {}
+
+    def fake_render(path, max_pages=4):
+        return [(1, TINY_PNG), (2, TINY_PNG)]
+
+    def fake_chat(settings, docs_payload, images=None):
+        captured['images'] = images
+        return {'records': [], 'unresolved': [{'source_file': '扫描年报.pdf', 'reason': 'test'}], 'summary': 'pdf vision'}
+
+    monkeypatch.setattr(ws, '_render_pdf_images', fake_render)
+    monkeypatch.setattr(ws, '_chat', fake_chat)
+    settings = {'ai_base_url': 'http://mock/v1', 'ai_api_key': 'k', 'ai_model': 'vision-model'}
+    res = ws.extract_workspace([doc], {'扫描年报.pdf': pdf}, settings)
+    assert res['mode'] == 'ai'
+    assert [im['label'] for im in captured['images']] == ['扫描年报.pdf 第 1 页', '扫描年报.pdf 第 2 页']
+    assert all(im['mime'] == 'image/png' and im['b64'] for im in captured['images'])
+
+
+def test_workspace_upload_accepts_images_api(api_server, tmp_path):
+    base = api_server['base']
+    from conftest import multipart_files
+    body, ctype = multipart_files([('标注截图.png', TINY_PNG)])
+    code, resp, _ = http_request(base + '/api/workspace/upload', data=body, headers={'Content-Type': ctype}, method='POST')
+    j = json.loads(resp.decode('utf-8'))
+    assert j['ok'] is True and j['docs'][0]['kind'] == 'image'
+    assert j['docs'][0]['display_name'] == '标注截图.png'

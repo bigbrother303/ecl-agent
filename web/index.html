@@ -41,16 +41,16 @@
       <div class="hero compact">
         <div class="hero-badge"><span class="pulse-dot"></span>证据工作区 · 散落表格 + 文字标注 + 年报片段</div>
         <h1>把散落的数据和文字标注交给 Agent，<br><span class="grad-text">抽取成可审计的 ECL 底稿。</span></h1>
-        <p class="hero-sub">支持同时上传多个 Excel/CSV 片段、TXT/MD/JSON 文字标注与 PDF 年报片段。AI 读取当前工作区全部文档并起草候选记录（附来源引用、定位与置信度），你确认后才进入 A/B/C 计量。</p>
+        <p class="hero-sub">支持同时上传多个 Excel/CSV 片段、TXT/MD/JSON 文字标注、PDF 年报片段与 PNG/JPG 截图（扫描 PDF 与图片走多模态模型视觉通道）。AI 读取当前工作区全部文档并起草候选记录（附来源引用、定位与置信度），你确认后才进入 A/B/C 计量。</p>
       </div>
       <div class="workspace-grid">
         <div class="card ws-upload-card">
           <div class="card-head"><h3>证据文件</h3><span class="card-sub" id="wsDocSummary">0 个文档</span></div>
           <div class="dropzone small" id="wsDropzone">
-            <input type="file" id="wsFileInput" multiple accept=".xlsx,.xlsm,.xls,.csv,.txt,.md,.json,.pdf" hidden>
+            <input type="file" id="wsFileInput" multiple accept=".xlsx,.xlsm,.xls,.csv,.txt,.md,.json,.pdf,.png,.jpg,.jpeg,.webp" hidden>
             <div class="drop-icon small"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg></div>
             <div class="drop-title">将多个片段文件拖入此处，或点击选择文件</div>
-            <div class="drop-hint">.xlsx / .xlsm / .xls / .csv · .txt / .md / .json · .pdf（PDF 经 pdftotext 提取文本）</div>
+            <div class="drop-hint">.xlsx / .xlsm / .xls / .csv · .txt / .md / .json · .pdf（文本层用 pdftotext；扫描页渲染为图像）· .png / .jpg / .webp</div>
             <div class="drop-actions">
               <button class="btn primary" id="btnWsPick">选择文件</button>
               <button class="btn ghost" id="btnWsSample">载入示例工作区</button>
@@ -373,7 +373,7 @@
         <div class="modal-tip" id="llmInfo"></div>
         <div class="test-result" id="llmMsg"></div>
       </div>
-      <p class="modal-tip">数据外发范围：单表映射只发送工作表预览行；证据工作区抽取会把工作区内已上传文档的文本与表格预览（每份最多约 14,000 字符，表格前 45×18 网格）发送到所配置接口。改用下方内置本地模型或内置规则可避免云端外发。未配置 API Key 时使用内置规则/手动映射；API Key 只保存在本机配置文件，页面不会回显明文。</p>
+      <p class="modal-tip">数据外发范围：单表映射只发送工作表预览行；证据工作区抽取会把工作区内已上传文档的文本与表格预览（每份最多约 14,000 字符，表格前 45×18 网格）发送到所配置接口；图片与扫描 PDF 页面会以图像（image_url/base64）一并发送，需要模型支持多模态视觉输入（当前本地文本模型不支持时请改用支持视觉的接口/模型，否则会回退规则并提示）。改用内置本地模型或内置规则可避免云端外发。API Key 只保存在本机配置文件，页面不会回显明文。</p>
     </div>
     <div class="modal-foot">
       <button class="btn ghost" id="btnTestAI">测试连接</button>
