@@ -278,7 +278,7 @@ def run_job_worker(job: dict, q: 'queue.Queue'):
             unknown = [c for c in input_codes if c and c not in known and not c.startswith('ROW')]
             if unknown:
                 shown = '、'.join(unknown[:5]) + (' 等' if len(unknown) > 5 else '')
-                warnings.append(f'{len(unknown)} 家公司（{shown}）不在预置历史账龄库中：如本次输入含该公司多年数据会用其自身迁徙，否则按行业同档中位数回退；披露对比仅在表内自带披露率列或判分答案库收录时才显示')
+                warnings.append(f'{len(unknown)} 家公司（{shown}）不在预置历史账龄库中：如输入包含该公司多年数据，将使用其自身迁徙率；否则按行业同档中位数回退。披露对比仅在表内提供披露率列或判分答案库收录时显示')
         except Exception:  # noqa: BLE001
             pass
         meta = {
@@ -297,11 +297,11 @@ def run_job_worker(job: dict, q: 'queue.Queue'):
         outputs = {k: (Path(v).name if v else None) for k, v in out['outputs'].items()}
         meta['warnings'] = warnings
         if out['n_valid'] > 0 and len(out['results']) < out['n_valid']:
-            warnings.append(f'有 {out["n_valid"] - len(out["results"])} 行通过校验但未进入盲算（年份无法解析或口径不完整），请检查年份/账龄列')
+            warnings.append(f'有 {out["n_valid"] - len(out["results"])} 行通过校验但未进入盲算（年份无法解析或口径不完整），请检查年份及账龄列')
         if not outputs.get('docx'):
-            warnings.append('Word 报告未生成：本机缺少 python-docx 组件')
+            warnings.append('Word 报告生成失败，请查看运行日志')
         if not outputs.get('pptx'):
-            warnings.append('PPT 汇报未生成：本机缺少 python-pptx 组件')
+            warnings.append('PPT 汇报生成失败，请查看运行日志')
         summary = []
         for r in out['results']:
             summary.append({
@@ -555,7 +555,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({'ok': False, 'error': '任务不存在或已过期，请重新上传文件'})
         res = job['result']
         if not res['diagnosis']['ready']:
-            return self._json({'ok': False, 'error': '当前字段映射还不完整，请先补全必需字段：' + '、'.join(res['diagnosis']['missing'])})
+            return self._json({'ok': False, 'error': '当前字段映射不完整，请先补全必需字段：' + '、'.join(res['diagnosis']['missing'])})
         with JOBS_LOCK:
             if job.get('running'):
                 return self._json({'ok': False, 'error': '该任务正在运行中'})

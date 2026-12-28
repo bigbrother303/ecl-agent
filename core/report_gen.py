@@ -103,7 +103,7 @@ def _write_docx_stdlib(results: list[dict], orders: list[dict], docx_path: Path)
               '盲算 M1：M0 × OLS 前瞻因子；样本年度不足 3 个时自动回退为 1.0。',
               '历史均值基准：公司截至评估年末的历史平均实际核销率。',
               '行业平均基准：同年全样本公司自披露综合计提率的均值（仅判卷阶段使用）。',
-              '综合计提率（存量、全周期）与次年实际核销率（流量、单年）口径不同，不可直接相减。']:
+              '综合计提率（存量、全周期）与次年实际核销率（流量、单年）口径不同，不宜直接相减比较。']:
         body.append(_docx_para('• ' + s, size=20, after=60))
     sect = ('<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>'
             '<w:pgMar w:top="1440" w:right="1200" w:bottom="1440" w:left="1200" '
@@ -205,9 +205,9 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
         for e in errors:
             lines.append(f"- 第 {e.get('row')} 行 {e.get('code')} {e.get('year')}：{e.get('error')}")
     lines += ['', '## 口径提醒', '',
-              '1. 综合计提率是「整批欠条全周期预计损失」的存量口径，次年实际核销是「单年真销掉」的流量口径，二者不可直接相减判胜负。',
+              '1. 综合计提率为存量、全周期口径，次年实际核销为单年流量口径，二者口径不同，不宜直接相减作为优劣判断。',
               '2. 本流程 Agent A/B 不读取公司披露答案；仅 Agent C 判卷阶段读取答案。',
-              '3. 前瞻 OLS 样本年度点少时统计不显著，自动回退为因子 1.0。']
+              '3. 前瞻 OLS 年度样本较少时，如统计不显著则回退为因子 1.0。']
     md_path.write_text('\n'.join(lines), encoding='utf-8')
 
     # Word：优先用 python-docx（样式更丰富）；本机没有时用内置 OOXML 生成器兜底，保证 Word 报告始终产出
@@ -242,7 +242,7 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
                   '盲算 M1：M0 × OLS 前瞻因子；样本年度不足 3 个时自动回退为 1.0。',
                   '历史均值基准：公司截至评估年末的历史平均实际核销率。',
                   '行业平均基准：同年全样本公司自披露综合计提率的均值（仅判卷阶段使用）。',
-                  '综合计提率（存量、全周期）与次年实际核销率（流量、单年）口径不同，不可直接相减。']:
+                  '综合计提率（存量、全周期）与次年实际核销率（流量、单年）口径不同，不宜直接相减比较。']:
             doc.add_paragraph(s, style='List Bullet')
         doc.save(docx_path)
     except Exception:
@@ -279,9 +279,9 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
         slide = prs.slides.add_slide(prs.slide_layouts[1])
         slide.shapes.title.text = '局限与诚实结论'
         tf = slide.placeholders[1].text_frame
-        for s in ['不宣称 AI 比公司财务更准；公开数据缺内部逐笔客户信息',
-                  '前瞻 OLS 年度样本少，统计不显著时自动回退',
-                  '综合计提率（存量）与次年核销（流量）口径不同，不可直接相减']:
+        for s in ['本工具用于辅助复核，不替代公司财务判断；公开数据不含内部逐笔客户信息',
+                  '前瞻 OLS 年度样本较少，统计不显著时自动回退',
+                  '综合计提率（存量）与次年核销（流量）口径不同，不宜直接相减比较']:
             tf.add_paragraph().text = s
         prs.save(pptx_path)
     except Exception:

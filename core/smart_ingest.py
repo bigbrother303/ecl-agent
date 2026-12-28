@@ -428,7 +428,7 @@ def heuristic_mapping(sheets: dict[str, pd.DataFrame]) -> dict:
                     'sheet': name, 'header_row': hdr, 'unit': unit or '千元', 'unit_guessed': not bool(unit),
                     'default_year': default_year, 'columns': cols, '_score': score,
                     'source': 'rules', 'confidence': None,
-                    'notes': '使用内置规则识别表头与字段，可手动调整映射',
+                    'notes': '使用内置规则识别表头与字段，可在下方手动调整映射',
                 }
     if best is None:
         first = next(iter(sheets.items()))
@@ -523,7 +523,7 @@ def ai_map(profiles: list[dict], settings: dict) -> dict:
     if not isinstance(obj, dict):
         raise AIError('AI 未能返回合法 JSON 映射')
     if not obj.get('sheet'):
-        raise AIError(str(obj.get('notes') or 'AI 认为该表不含应收账款/账龄数据'))
+        raise AIError(str(obj.get('notes') or '该表未识别到应收账款/账龄数据'))
     raw_cols = obj.get('columns') or {}
     if isinstance(raw_cols, list):  # 少数模型会返回 [{field, index}] 数组
         raw_cols = {str(x.get('field')): x.get('index') for x in raw_cols if isinstance(x, dict)}
@@ -748,7 +748,7 @@ def apply_mapping(sheets: dict[str, pd.DataFrame], mapping: dict) -> tuple[pd.Da
         skip_patterns = re.split(r'[,，;；、]', skip_patterns)
     warnings: list[str] = []
     if mapping.get('unit_guessed'):
-        warnings.append(f'表内未明确标注金额单位，已按「{unit}」解析；若原表是元/万元/亿元，请在映射面板切换金额单位后重新解析')
+        warnings.append(f'表内未明确标注金额单位，已按「{unit}」解析；如原表单位为元/万元/亿元，请在映射面板切换后重新解析')
     records = []
     skipped = 0
     for r in range(header_row, len(raw)):
@@ -801,11 +801,11 @@ def apply_mapping(sheets: dict[str, pd.DataFrame], mapping: dict) -> tuple[pd.Da
         cols_order = list(col_map.keys())
     df = pd.DataFrame(records, columns=cols_order)
     if not col_map:
-        warnings.append('没有识别到任何标准字段，请在映射面板中手动选择对应列')
+        warnings.append('未识别到标准字段，请在映射面板中手动选择对应列')
     if 'ar_total' not in col_map:
-        warnings.append('未映射「应收账款合计」列，无法计算 ECL')
+        warnings.append('未映射「应收账款合计」列，暂无法计算 ECL')
     if not any(k in col_map for k in ['age_1y', 'age_3py_merged']):
-        warnings.append('未映射账龄分档列（1年以内 / 3年以上合并等），无法计算迁徙率')
+        warnings.append('未映射账龄分档列（1年以内 / 3年以上合并等），暂无法计算迁徙率')
     if any(rec.get('year') == '' for rec in records) and records:
         warnings.append('部分行没有年份，请在映射面板填写「默认年份」或映射年份列')
     info = {
@@ -902,7 +902,7 @@ def ingest_file(path: str | Path, settings: dict | None = None, mapping: dict | 
     mapping = dict(mapping)
     if mode == 'manual':
         mapping['source'] = 'manual'
-        mapping['notes'] = '手动字段映射，改完可再次点击「按当前映射重新解析」'
+        mapping['notes'] = '手动字段映射；修改后可再次点击「按当前映射重新解析」'
         mapping['confidence'] = None
         mapping.setdefault('skip_row_patterns', ['合计', '小计', '总计'])
     # 若 AI 给的 sheet 不在工作簿里，尽量按名称模糊匹配，否则回退第一个 sheet

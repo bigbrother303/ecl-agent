@@ -13,9 +13,8 @@
     <div class="brand">
       <div class="brand-logo">
         <svg viewBox="0 0 40 40" width="34" height="34" aria-hidden="true">
-          <defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#22d3ee"/><stop offset="1" stop-color="#6366f1"/></linearGradient></defs>
-          <rect x="2" y="2" width="36" height="36" rx="10" fill="url(#lg)"/>
-          <path d="M11 28V12h16v4H16v2.5h9v3.6h-9V24h12v4z" fill="#06121f"/>
+          <rect x="2" y="2" width="36" height="36" rx="10" fill="#111113"/>
+          <path d="M11 28V12h16v4H16v2.5h9v3.6h-9V24h12v4z" fill="#ffffff"/>
         </svg>
       </div>
       <div class="brand-text">
@@ -35,9 +34,9 @@
     <!-- ============ 1. 上传首页 ============ -->
     <section id="viewUpload" class="view">
       <div class="hero">
-        <div class="hero-badge"><span class="pulse-dot"></span>任意表头 · AI 智能识表 · 本地离线计算</div>
-        <h1>拖入任意应收账款表，<br><span class="grad-text">三个 Agent 现场算给你看。</span></h1>
-        <p class="hero-sub">不需要先整理成固定模板。表头在第几行、列叫什么、单位是元还是万元、年份怎么写——AI 帮你读懂；读不懂或识别不准的地方，下拉点一下就能改。</p>
+        <div class="hero-badge"><span class="pulse-dot"></span>多表头格式支持 · AI 辅助识表 · 本地计算</div>
+        <h1>导入应收账款账龄表，<br><span class="grad-text">完成三 Agent 自动计量。</span></h1>
+        <p class="hero-sub">无需预先整理为固定模板。表头位置、列名、金额单位与年份格式可由 AI 辅助识别；识别结果可在映射面板中手动调整。</p>
       </div>
 
       <div class="dropzone" id="dropzone">
@@ -45,29 +44,29 @@
         <div class="drop-icon">
           <svg viewBox="0 0 24 24" width="34" height="34" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg>
         </div>
-        <div class="drop-title">把 Excel / CSV 拖到这里，或点击选择文件</div>
-        <div class="drop-hint">支持 .xlsx / .xlsm / .xls / .csv · 多 sheet、标题行、合并表头、万元/元单位、合计行都能处理</div>
+        <div class="drop-title">将 Excel / CSV 文件拖入此处，或点击选择文件</div>
+        <div class="drop-hint">支持 .xlsx / .xlsm / .xls / .csv；可识别多工作表、标题行、合并表头、金额单位及合计行</div>
         <div class="drop-actions">
           <button class="btn primary" id="btnPick">选择文件</button>
-          <button class="btn ghost" id="btnSample">用示例数据试跑</button>
+          <button class="btn ghost" id="btnSample">载入示例数据</button>
         </div>
         <div class="drop-loading" id="uploadLoading" hidden>
-          <span class="spinner"></span><span id="uploadLoadingText">AI 正在读表…</span>
+          <span class="spinner"></span><span id="uploadLoadingText">正在识别表格…</span>
         </div>
       </div>
 
       <div class="cap-grid">
         <div class="cap-card">
           <div class="cap-ico a">A</div>
-          <div><h3>Agent A · 读入校验</h3><p>智能字段映射、单位换算，六档账龄勾稽与结构校验，拦截异常行。</p></div>
+          <div><h3>Agent A · 读入校验</h3><p>字段映射、单位换算与账龄勾稽校验，识别并拦截异常行。</p></div>
         </div>
         <div class="cap-card">
           <div class="cap-ico b">B</div>
-          <div><h3>Agent B · 盲算计量</h3><p>账龄迁徙率法算 M0，OLS 前瞻因子算 M1；只看账龄与历史，不偷看公司答案。</p></div>
+          <div><h3>Agent B · 盲算计量</h3><p>采用账龄迁徙率法计算 M0，并结合 OLS 前瞻因子计算 M1；仅使用账龄与历史数据。</p></div>
         </div>
         <div class="cap-card">
           <div class="cap-ico c">C</div>
-          <div><h3>Agent C · 判卷交付</h3><p>盲算锁定后才读披露值，对比公司自披露、历史均值、行业均值，生成复核工单与报告。</p></div>
+          <div><h3>Agent C · 判卷交付</h3><p>盲算结果锁定后读取披露数据，对比公司披露值、历史均值与行业均值，生成复核工单与报告。</p></div>
         </div>
       </div>
 
@@ -75,9 +74,9 @@
         <div class="proof-title">研究底稿 · 回测记录</div>
         <div class="proof-items">
           <div class="proof-item"><b>35 家</b><span>工程机械及产业链公司</span></div>
-          <div class="proof-item"><b>198 份</b><span>年报 / 半年报，逐格可溯源页码</span></div>
-          <div class="proof-item"><b>0.83–0.94</b><span>盲算与公司披露横截面相关系数</span></div>
-          <div class="proof-item"><b>MAE −21.7%</b><span>公平回测相对历史均值基准</span></div>
+          <div class="proof-item"><b>198 份</b><span>年报 / 半年报，数据可溯源至页码</span></div>
+          <div class="proof-item"><b>0.83–0.94</b><span>盲算与公司披露值的截面相关系数</span></div>
+          <div class="proof-item"><b>MAE −21.7%</b><span>公平回测相对历史均值基准的降幅</span></div>
         </div>
       </div>
     </section>
@@ -104,7 +103,7 @@
             <label class="field"><span>工作表</span><select id="selSheet"></select></label>
             <label class="field"><span>表头行</span><input type="number" id="inpHeaderRow" min="1" max="500" step="1"></label>
             <label class="field"><span>金额单位</span><select id="selUnit"><option value="千元">千元</option><option value="万元">万元</option><option value="百万元">百万元</option><option value="元">元</option><option value="亿元">亿元</option></select></label>
-            <label class="field"><span>默认年份</span><input type="text" id="inpDefaultYear" placeholder="无年份列时填"></label>
+            <label class="field"><span>默认年份</span><input type="text" id="inpDefaultYear" placeholder="无年份列时填写"></label>
           </div>
           <div class="mapping-fields" id="mappingFields"></div>
           <div class="warnings" id="prepareWarnings" hidden></div>
@@ -156,7 +155,7 @@
           <div class="node" data-node="a">
             <div class="node-head">
               <div class="node-ico a">A</div>
-              <div class="node-titles"><div class="node-title">Agent A · 校验</div><div class="node-sub">读入 · 单位 · 勾稽</div></div>
+              <div class="node-titles"><div class="node-title">Agent A</div><div class="node-sub">读入 · 校验</div></div>
               <div class="node-state" data-state="idle"></div>
             </div>
             <div class="node-body" data-body="a"><div class="node-idle">等待输入…</div></div>
@@ -164,18 +163,18 @@
           <div class="node" data-node="b">
             <div class="node-head">
               <div class="node-ico b">B</div>
-              <div class="node-titles"><div class="node-title">Agent B · 盲算</div><div class="node-sub">迁徙率 · 前瞻因子</div></div>
+              <div class="node-titles"><div class="node-title">Agent B</div><div class="node-sub">盲算 · 迁徙率</div></div>
               <div class="node-state" data-state="idle"></div>
             </div>
-            <div class="node-body" data-body="b"><div class="node-idle">不读公司披露答案</div></div>
+            <div class="node-body" data-body="b"><div class="node-idle">不使用公司披露数据</div></div>
           </div>
           <div class="node" data-node="c">
             <div class="node-head">
               <div class="node-ico c">C</div>
-              <div class="node-titles"><div class="node-title">Agent C · 判卷</div><div class="node-sub">复算 · 披露 / 行业对比</div></div>
+              <div class="node-titles"><div class="node-title">Agent C</div><div class="node-sub">判卷 · 对比</div></div>
               <div class="node-state" data-state="idle"></div>
             </div>
-            <div class="node-body" data-body="c"><div class="node-idle">盲算锁定后才读答案</div></div>
+            <div class="node-body" data-body="c"><div class="node-idle">盲算锁定后读取披露数据</div></div>
           </div>
           <div class="node" data-node="reports">
             <div class="node-head">
@@ -186,7 +185,7 @@
             <div class="node-body" data-body="reports"><div class="node-idle">等待判卷结果…</div></div>
           </div>
         </div>
-        <div class="canvas-hint">点击任意节点，查看该 Agent 的输入、输出与口径</div>
+        <div class="canvas-hint">点击任意节点，查看各阶段的输入、输出与口径</div>
       </div>
 
       <section class="results-card" id="resultsCard" hidden>
@@ -200,7 +199,7 @@
         <div class="downloads" id="downloads"></div>
         <div class="results-foot">
           <button class="btn ghost" id="btnOpenFolder">打开输出文件夹</button>
-          <button class="btn ghost" id="btnAgain">换一张表继续</button>
+          <button class="btn ghost" id="btnAgain">重新上传文件</button>
         </div>
       </section>
     </section>
@@ -221,7 +220,7 @@
   <div class="modal">
     <div class="modal-head"><h3>设置 · AI 识表接口</h3><button class="modal-close" data-close="settingsModal">×</button></div>
     <div class="modal-body">
-      <p class="modal-desc">AI 只负责“读懂任意表格的表头与口径”，任何数值计算都在本机完成。支持任意 <b>OpenAI 兼容</b> 接口（OpenAI / DeepSeek / 通义 / Moonshot / vLLM / Ollama 等）。</p>
+      <p class="modal-desc">AI 仅用于识别表格结构与字段映射，数值计算均在本机完成。支持 <b>OpenAI 兼容</b> 接口（OpenAI / DeepSeek / 通义 / Moonshot / vLLM / Ollama 等）。</p>
       <div class="preset-row">
         <button class="chip-btn" data-preset="deepseek">DeepSeek</button>
         <button class="chip-btn" data-preset="openai">OpenAI</button>
@@ -231,7 +230,7 @@
       <label class="field full"><span>API Key</span><input type="password" id="setApiKey" placeholder="sk-…（仅保存在本机配置文件中）" autocomplete="off"></label>
       <label class="field full"><span>模型名</span><input type="text" id="setModel" placeholder="deepseek-chat" autocomplete="off"></label>
       <div class="test-result" id="testResult"></div>
-      <p class="modal-tip">不填 API Key 也能用：程序会走内置规则识表 + 手动字段映射，数值计算与报告生成完全不受影响。</p>
+      <p class="modal-tip">未配置 API Key 时，系统使用内置规则与手动字段映射，计量与报告生成不受影响。</p>
     </div>
     <div class="modal-foot">
       <button class="btn ghost" id="btnTestAI">测试连接</button>

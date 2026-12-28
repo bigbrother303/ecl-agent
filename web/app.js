@@ -98,7 +98,7 @@
     const pill = $('#aiPill');
     const on = hasAI();
     pill.classList.toggle('on', on);
-    $('#aiPillText').textContent = on ? `AI 识表：${S.settings.ai_model}` : 'AI 识表：未配置（点此设置）';
+    $('#aiPillText').textContent = on ? `AI 识表：${S.settings.ai_model}` : 'AI 识表：未配置（点击设置）';
   }
 
   function bindEvents() {
@@ -123,9 +123,9 @@
     $('#aiPill').addEventListener('click', openSettings);
     $('#btnHistory').addEventListener('click', openHistory);
     $('#btnExit').addEventListener('click', () => {
-      if (!confirm('确定退出 ECL Agent 吗？退出后本地服务将关闭（已生成的文件仍保存在输出文件夹）。')) return;
+      if (!confirm('确认退出 ECL Agent？退出后本地服务将关闭，已生成文件仍保留在输出文件夹。')) return;
       fetch('/api/shutdown', { method: 'POST' }).finally(() => {
-        document.body.innerHTML = '<div style="display:grid;place-items:center;height:100vh;color:#8ea2c4;font-family:sans-serif">ECL Agent 已退出，可关闭此页面。</div>';
+        document.body.innerHTML = '<div style="display:grid;place-items:center;height:100vh;color:var(--muted);font-family:sans-serif">ECL Agent 已退出，可关闭此页面。</div>';
       });
     });
 
@@ -247,7 +247,7 @@
     let notes = [];
     const conf = d.mapping && d.mapping.confidence;
     if (d.ai_error) notes.push('AI 识表提示：' + d.ai_error + '。已自动回退到内置规则识别，可手动修改下方映射。');
-    else if (d.mode !== 'ai' && !hasAI()) notes.push('当前用内置规则识表（未配置 AI Key）。字段已自动对上，直接核对即可；配置 AI 后连没有表头的乱表也能读。');
+    else if (d.mode !== 'ai' && !hasAI()) notes.push('当前使用内置规则识表（未配置 API Key）。字段已自动映射，请核对；配置 AI 后可用于表头不规范的表格。');
     if (notes.length) {
       aiNote.textContent = notes.join(' ');
       aiNote.classList.toggle('warn', !!d.ai_error);
@@ -282,23 +282,23 @@
         return `<td>${esc(v ?? '—')}</td>`;
       }).join('') + '</tr>';
     });
-    if (!tb) tb = `<tr><td colspan="${fieldsInPreview.length}" style="text-align:center;color:#5f7396">暂无数据行，请调整字段映射后重新解析</td></tr>`;
+    if (!tb) tb = `<tr><td colspan="${fieldsInPreview.length}" style="text-align:center;color:var(--dim)">暂无数据行，请调整字段映射后重新解析</td></tr>`;
     $('#previewTable').innerHTML = th + tb;
     $('#previewSummary').textContent = `${info.n_rows} 行 · 已跳过 ${info.skipped_rows ?? 0} 行（标题/合计等）· 映射 ${Object.keys(S.mapping.columns || {}).length} 个字段`;
 
     const banner = $('#readyBanner');
     if (diag.ready) {
       banner.className = 'ready-banner ok';
-      banner.innerHTML = `必需字段已齐全：应收账款合计 + 账龄分档${diag.has_six ? '（六档）' : '（四档合并）'}。可以开始计量；如需调整，改完映射后点「按当前映射重新解析」。`;
+      banner.innerHTML = `必需字段已齐全：应收账款合计 + 账龄分档${diag.has_six ? '（六档）' : '（四档合并）'}。可以开始计量；如需调整，请修改映射后点击「按当前映射重新解析」。`;
     } else {
       banner.className = 'ready-banner bad';
-      banner.innerHTML = '还不能开始计量，缺少：<b>' + esc((diag.missing || []).join('；')) + '</b>。请在下方字段映射中补齐，然后点击「按当前映射重新解析」。';
+      banner.innerHTML = '暂不能开始计量，缺少：<b>' + esc((diag.missing || []).join('；')) + '</b>。请在下方字段映射中补齐，然后点击「按当前映射重新解析」。';
     }
     banner.hidden = false;
 
     $('#btnRun').disabled = !diag.ready;
     $('#actionInfo').textContent = diag.ready
-      ? `已识别 ${diag.row_count} 行有效数据，${diag.has_six ? '六档迁徙' : '四档简化'}口径。点击后真实运行 Agent A→B→C 并生成交付物（全本地计算）。`
+      ? `已识别 ${diag.row_count} 行有效数据，采用${diag.has_six ? '六档迁徙' : '四档简化'}口径。点击后将运行 Agent A→B→C 并在本机生成交付物。`
       : '请先补全必需字段映射并重新解析。';
     $('#remapStatus').textContent = '';
   }
@@ -401,10 +401,10 @@
     });
     const body = (k) => $(`.node-body[data-body="${k}"]`);
     body('input').innerHTML = '';
-    body('a').innerHTML = '<div class="node-idle">等待输入…</div>';
-    body('b').innerHTML = '<div class="node-idle">不读公司披露答案</div>';
-    body('c').innerHTML = '<div class="node-idle">盲算锁定后才读答案</div>';
-    body('reports').innerHTML = '<div class="node-idle">等待判卷结果…</div>';
+    body('a').innerHTML = '<div class="node-idle">等待输入</div>';
+    body('b').innerHTML = '<div class="node-idle">不使用公司披露数据</div>';
+    body('c').innerHTML = '<div class="node-idle">盲算锁定后读取披露数据</div>';
+    body('reports').innerHTML = '<div class="node-idle">等待判卷结果</div>';
 
     // 输入节点内容
     const modeLabel = S.ingest.mode === 'ai' ? 'AI 语义识表' : S.ingest.mode === 'manual' ? '手动映射' : '规则识表';
@@ -416,7 +416,7 @@
         <span class="chip">表头第 ${info.header_row} 行</span>
         <span class="chip">${esc(info.unit)}</span>
       </div>
-      <div class="node-line" style="color:#8ea2c4">解析出 <b>${info.n_rows}</b> 行 · ${esc(modeLabel)}</div>`;
+      <div class="node-line" style="color:var(--muted)">解析出 <b>${info.n_rows}</b> 行 · ${esc(modeLabel)}</div>`;
     $('#wbFileName').textContent = fname;
     $('#wbFileSub').textContent = `${info.sheet || ''} · ${info.unit} · ${S.ingest.mapping && S.ingest.mapping.source === 'ai' ? 'AI 识表' : '映射结果'}`;
     setWbStatus('准备运行', '');
@@ -442,7 +442,7 @@
       circle.setAttribute('class', 'edge-pulse');
       circle.dataset.edge = e.id;
       circle.setAttribute('r', '3.6');
-      circle.setAttribute('fill', '#67e8f9');
+      circle.setAttribute('fill', '#111113');
       circle.style.display = 'none';
       svg.appendChild(circle);
       const lab = document.createElement('div');
@@ -496,11 +496,11 @@
     const path = $(`#edgeSvg path[data-edge="${edgeId}"]`);
     const lab = $(`#canvasLabels .edge-label[data-edge="${edgeId}"]`);
     if (path) {
-      path.style.stroke = st.status === 'done' ? 'rgba(52,211,153,.55)' : st.status === 'active' ? 'rgba(34,211,238,.88)' : 'rgba(96,130,180,.42)';
+      path.style.stroke = st.status === 'done' ? 'rgba(17,17,19,.72)' : st.status === 'active' ? '#111113' : 'rgba(113,113,122,.42)';
       path.style.strokeWidth = st.status === 'idle' ? '1.6' : '2.2';
       path.style.strokeDasharray = st.status === 'idle' ? 'none' : '6 6';
       path.style.animation = st.status === 'active' ? 'dashmove 0.9s linear infinite' : 'none';
-      path.style.filter = st.status === 'active' ? 'drop-shadow(0 0 5px rgba(34,211,238,.55))' : 'none';
+      path.style.filter = st.status === 'active' ? 'drop-shadow(0 0 4px rgba(0,0,0,.22))' : 'none';
     }
     if (lab) {
       lab.classList.toggle('active', st.status === 'active');
@@ -712,7 +712,7 @@
           <span class="chip ${ev.n_valid ? 'good' : 'bad'}">有效 ${ev.n_valid}</span>
           <span class="chip ${nErr ? 'warn' : ''}">拦截 ${nErr}</span>
         </div>
-        ${nErr ? `<div class="node-line" style="color:#fcd34d">如：${esc(String((ev.errors[0] || {}).error || '').slice(0, 34))}…</div>` : ''}`;
+        ${nErr ? `<div class="node-line" style="color:var(--text)">示例：${esc(String((ev.errors[0] || {}).error || '').slice(0, 34))}…</div>` : ''}`;
       return;
     }
     if (stage === 'b') {
@@ -762,7 +762,7 @@
     body.innerHTML = `
       <div class="node-line">已生成 <b>${keys.length}</b> 份交付物</div>
       <div class="node-chips">${chips || '<span class="chip warn">未生成</span>'}</div>
-      <div class="node-line" style="color:#8ea2c4">点击节点可下载 →</div>`;
+      <div class="node-line" style="color:var(--muted)">点击节点可下载 →</div>`;
   }
 
   // ---------- 结果渲染 ----------
@@ -786,7 +786,7 @@
     const cols = ['公司', '年份', '口径', '盲算 M0', 'M1 前瞻', '公司自披露', 'M0−披露 (pp)', '行业平均', '历史均值', '次年核销(千元)'];
     let html = '<tr>' + cols.map((c) => `<th>${c}</th>`).join('') + '</tr>';
     if (!results.length) {
-      html += `<tr><td colspan="${cols.length}" style="text-align:center;color:#5f7396">没有可计量的有效行，请检查输入数据或字段映射</td></tr>`;
+      html += `<tr><td colspan="${cols.length}" style="text-align:center;color:var(--dim)">没有可计量的有效行，请检查输入数据或字段映射</td></tr>`;
     }
     results.forEach((r) => {
       const d = r.diff_m0_vs_disclosed_pp;
@@ -827,7 +827,7 @@
         dl.push(`<a class="dl-btn" href="/api/download?name=${encodeURIComponent(result.outputs[k])}"><span class="ext">${OUTPUT_META[k].ext}</span>${OUTPUT_META[k].label}</a>`);
       }
     });
-    $('#downloads').innerHTML = dl.join('') || '<span style="color:#8ea2c4;font-size:12px">没有生成文件（请查看运行日志 logs/server.log）</span>';
+    $('#downloads').innerHTML = dl.join('') || '<span style="color:var(--muted);font-size:12px">没有生成文件（请查看运行日志 logs/server.log）</span>';
     $('#btnOpenFolder').style.display = '';
   }
 
@@ -877,8 +877,8 @@
     const node = $(`.node[data-node="${nodeKey}"]`);
     const running = node && node.dataset.status === 'running';
     return running
-      ? '<div style="display:flex;align-items:center;gap:10px;color:#a5f3fc"><span class="spinner"></span>该 Agent 正在运行，结果稍后自动更新…</div>'
-      : '<p>该节点尚未运行。点击「开始计量」后，这里会显示它的真实输入、输出与口径。</p>';
+      ? '<div style="display:flex;align-items:center;gap:10px;color:var(--text)"><span class="spinner"></span>该阶段正在运行，结果完成后自动更新。</div>'
+      : '<p>该节点尚未运行。点击「开始计量」后，将在此显示输入、输出与口径。</p>';
   }
 
   function drawerInput() {
@@ -922,8 +922,8 @@
 
   function drawerB(ev) {
     const rs = ev.results || [];
-    let html = `<h4>盲算结果（不读公司披露值）</h4>`;
-    if (!rs.length) return html + '<p>没有可盲算的样本行（可能全部被 Agent A 拦截，或年份无法解析）。</p>';
+    let html = `<h4>盲算结果（未使用公司披露值）</h4>`;
+    if (!rs.length) return html + '<p>没有可盲算的样本行，可能全部被 Agent A 拦截或年份无法解析。</p>';
     html += `<div class="table-wrap"><table><tr><th>公司</th><th>年份</th><th>口径</th><th>M0</th><th>M1</th><th>前瞻因子</th><th>历史均值</th></tr>`;
     rs.forEach((r) => {
       html += `<tr><td>${esc(r.name)}</td><td>${esc(r.year)}</td><td>${esc(r.mode)}</td><td>${pct(r.m0_rate)}</td><td>${pct(r.m1_rate)}</td><td>${r.forward_factor == null ? '—' : Number(r.forward_factor).toFixed(3)}</td><td>${pct(r.hist_mean_rate)}</td></tr>`;
@@ -939,14 +939,14 @@
     html += `<h4>口径说明</h4><ul>
       <li>M0 = 账龄迁徙率法：用历史账龄滚迁中位数得到各档历史损失率 h，再按当期各档余额加权。</li>
       <li>M1 = M0 × OLS 前瞻因子；景气指数 Z = 挖掘机销量同比/100 + (PMI−50)/10，年度样本不足 3 个时因子回退 1.0。</li>
-      <li>本阶段完全不读取公司披露的坏账准备或计提率。</li></ul>`;
+      <li>本阶段不读取公司披露的坏账准备或计提率。</li></ul>`;
     return html;
   }
 
   function drawerC(ev) {
     const rs = ev.results || [];
     let html = `<h4>判卷对比</h4>`;
-    if (!rs.length) return html + '<p>没有判卷结果（无有效盲算样本）。</p>';
+    if (!rs.length) return html + '<p>无有效盲算样本，暂无法判卷。</p>';
     html += `<div class="table-wrap"><table><tr><th>公司</th><th>年份</th><th>M0</th><th>M1</th><th>公司披露</th><th>M0−披露 pp</th><th>行业平均</th><th>次年核销</th></tr>`;
     rs.forEach((r) => {
       const d = r.diff_m0_vs_disclosed_pp;
@@ -956,7 +956,7 @@
     html += `<h4>口径说明</h4><ul>
       <li>盲算结果锁定后，C 阶段才读取判分答案库中的公司自披露综合计提率与次年实际核销。</li>
       <li>「行业平均」= 同年判分答案库全样本公司自披露综合计提率均值。</li>
-      <li>综合计提率是存量、全周期口径；次年实际核销是单年流量口径，两者不可直接相减判胜负。</li>
+      <li>综合计提率是存量、全周期口径；次年实际核销是单年流量口径，两者口径不同，不宜直接相减作为优劣判断。</li>
       <li>差异绝对值 &gt; 3 个百分点会进入复核工单。</li></ul>`;
     return html;
   }
@@ -967,10 +967,10 @@
     let html = `<h4>已生成交付物</h4>`;
     if (!keys.length) html += '<p>本次没有生成文件。</p>';
     keys.forEach((k) => {
-      html += `<div style="margin-bottom:10px"><a class="dl-btn" href="/api/download?name=${encodeURIComponent(outs[k])}"><span class="ext">${OUTPUT_META[k].ext}</span>${OUTPUT_META[k].label}</a><div style="font-size:11px;color:#5f7396;margin-top:4px">${esc(outs[k])}</div></div>`;
+      html += `<div style="margin-bottom:10px"><a class="dl-btn" href="/api/download?name=${encodeURIComponent(outs[k])}"><span class="ext">${OUTPUT_META[k].ext}</span>${OUTPUT_META[k].label}</a><div style="font-size:11px;color:var(--dim);margin-top:4px">${esc(outs[k])}</div></div>`;
     });
     const dir = S.meta ? S.meta.work_dir : '';
-    html += `<h4>输出位置</h4><p>所有文件保存在本机输出目录：<br><code style="color:#a5f3fc">${esc(dir)}/outputs</code></p>
+    html += `<h4>输出位置</h4><p>所有文件保存在本机输出目录：<br><code style="color:var(--text)">${esc(dir)}/outputs</code></p>
       <button class="btn ghost small" onclick="fetch('/api/open-folder',{method:'POST'})">打开输出文件夹</button>`;
     return html;
   }
@@ -1038,7 +1038,7 @@
     try {
       const res = await api('/api/history');
       const hist = res.history || [];
-      if (!hist.length) { body.innerHTML = '<div class="empty-tip">还没有运行记录。跑完一次计量后会出现在这里。</div>'; return; }
+      if (!hist.length) { body.innerHTML = '<div class="empty-tip">暂无运行记录。完成一次计量后将在此显示。</div>'; return; }
       body.innerHTML = hist.map((h) => {
         const links = Object.keys(OUTPUT_META).filter((k) => h.outputs && h.outputs[k]).map((k) =>
           `<a class="dl-btn" style="padding:5px 10px;font-size:11.5px" href="/api/download?name=${encodeURIComponent(h.outputs[k])}"><span class="ext">${OUTPUT_META[k].ext}</span>${OUTPUT_META[k].label}</a>`).join('');
@@ -1047,7 +1047,7 @@
         return `<div class="history-item">
           <div class="history-top"><span class="history-file">${esc(h.file_name)}</span><span class="history-time">${esc(pretty)}</span></div>
           <div class="history-meta"><span>有效样本 ${h.n_valid}/${h.n_input}</span><span>校验拦截 ${h.n_errors}</span><span>${h.mode === 'ai' ? 'AI 识表' : h.mode === 'manual' ? '手动映射' : '规则识表'}</span></div>
-          <div class="history-links">${links || '<span style="color:#5f7396;font-size:11.5px">无文件</span>'}</div>
+          <div class="history-links">${links || '<span style="color:var(--dim);font-size:11.5px">无文件</span>'}</div>
         </div>`;
       }).join('');
     } catch (e) { body.innerHTML = `<div class="empty-tip">加载失败：${esc(e.message)}</div>`; }
