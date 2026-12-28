@@ -28,7 +28,7 @@ from email.policy import default as email_default
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = '3.2.1'
+APP_VERSION = '3.3.0'
 IS_WIN = platform.system() == 'Windows'
 IS_MAC = platform.system() == 'Darwin'
 
@@ -65,6 +65,7 @@ for _p in (RES_DIR,):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from core import advice as ecl_advice  # noqa: E402
 from core import backtest as ecl_backtest  # noqa: E402
 from core import local_llm as ecl_local_llm  # noqa: E402
 from core import pipeline as ecl_pipeline  # noqa: E402
@@ -89,6 +90,8 @@ JOBS: dict[str, dict] = {}
 JOBS_LOCK = threading.Lock()
 HISTORY_LOCK = threading.Lock()
 WORKSPACE_LOCK = threading.Lock()
+LAST_RESULT_LOCK = threading.Lock()
+LAST_RESULT: dict = {'data': None}
 WORKSPACE_EXTRACT_LOCK = threading.Lock()
 SAMPLE_DIR = DATA_DIR / 'workspace_samples'
 
@@ -514,11 +517,15 @@ def run_job_worker(job: dict, q: 'queue.Queue'):
             'summary': summary[:50],
         }
         append_history(rec)
-        q.put({'stage': 'finished', 'ok': True, 'result': {
+        final_result = {
             'timestamp': out['timestamp'], 'n_input': out['n_input'], 'n_valid': out['n_valid'],
             'errors': sanitize(out['errors']), 'results': sanitize(out['results']),
             'outputs': outputs, 'meta': meta,
-        }})
+        }
+        job['final_result'] = final_result
+        with LAST_RESULT_LOCK:
+            LAST_RESULT['data'] = final_result
+        q.put({'stage': 'finished', 'ok': True, 'result': final_result})
     except Exception as e:  # noqa: BLE001
         log_error('run_job_worker error:\n' + traceback.format_exc())
         q.put({'stage': 'error', 'message': str(e), 'detail': traceback.format_exc()[-1500:]})
@@ -671,6 +678,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({'ok': False, 'error': '拒绝跨站请求（仅允许本机界面调用）'}, 403)
             if path == '/api/models/import':
                 return self._handle_model_import()
+            if path == '/api/advice/run':
+                return self._handle_advice_run()
             if path == '/api/local-llm/start':
                 return self._handle_local_llm_start()
             if path == '/api/local-llm/stop':
@@ -766,6 +775,31 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({'ok': False, 'error': str(e)}, 500)
 
     # ---------- handlers ----------
+    def _handle_advice_run(self):
+        body = self._read_json_body()
+        job_id = body.get('job_id')
+        result = None
+        job = None
+        with JOBS_LOCK:
+            if job_id:
+                job = JOBS.get(job_id)
+                if job:
+                    result = job.get('final_result')
+        if result is None:
+            with LAST_RESULT_LOCK:
+                result = LAST_RESULT.get('data')
+        if result is None:
+            return self._json({'ok': False, 'error': '请先完成一次计量，再生成复核意见'})
+        try:
+            advice = ecl_advice.generate_advice(result, load_settings(), out_dir=OUT_DIR)
+        except Exception as e:  # noqa: BLE001
+            log_error('advice error:\n' + traceback.format_exc())
+            return self._json({'ok': False, 'error': f'生成复核意见失败：{e}'})
+        if job is not None:
+            with JOBS_LOCK:
+                job['advice'] = advice
+        return self._json({'ok': True, 'advice': advice, 'file': advice.get('file')})
+
     def _handle_model_import(self):
         try:
             length = int(self.headers.get('Content-Length', '0'))

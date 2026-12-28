@@ -111,3 +111,13 @@
 - 启动：`POST /api/local-llm/start {model, ctx_size?}` 以参数列表启动 `llama-server -m <model> --host 127.0.0.1 --port <free> -c <ctx> --alias <stem>`，轮询 `/health`/`/v1/models`；`POST /api/local-llm/stop` 终止进程。
 - 配置切换：启动时保存原 AI 配置并切换到 `http://127.0.0.1:<port>/v1`（占位 Key `local-llama`，模型别名 `<stem>`）；停止且当前配置仍指向本地服务时恢复原配置；状态文件在工作区 `models/local_llm.json`，日志在 `logs/llama-server.log`。
 - 边界：不执行 shell、不允许任意路径二进制/模型、只监听 127.0.0.1；Linux 构建不包含 Windows exe；开发/测试可用 `ECL_LLAMA_SERVER` 指向假服务二进制。
+
+
+## 8. AI 复核意见层（v3.3.0）
+
+- 入口：`core/advice.py`，API `POST /api/advice/run {job_id?}`；输入为最近一次已完成流水线的结果（或指定 job 的最终结果）与 `meta.evidence` 证据来源。
+- 输出结构：`summary / findings[{company,year,severity,title,detail,evidence_refs}] / review_questions / suggested_actions / limitations / mode / ai_error / disclaimer`。
+- 规则：只能引用输入中已有数字与事实，不得编造或修改数字；findings 需带证据引用；若配置 AI（OpenAI 兼容接口），用系统提示词约束 JSON 输出；未配置或调用失败时回退确定性规则意见并记录 `ai_error`。
+- 文件：生成 `outputs/AI复核意见_<ts>.md`，页面提供下载；意见是辅助复核材料，不改变计算/报告中的数字，不替代财务复核判断。
+- 安全：发送给模型的内容只包括结果摘要、前 40 条差异样本、错误列表与证据来源摘录；不包含 API Key、本地路径、判分参考文件全文。
+- 前端：结果页新增「AI 复核意见」区域，按钮生成并渲染摘要、复核发现、问题、建议、局限与下载链接；未配置 AI 时按钮标注「规则兜底」。

@@ -15,6 +15,7 @@
 - **可手动修正的字段映射**：左侧 14 个标准字段逐列下拉选择，实时显示列样例；修改后点击「按当前映射重新解析」，预览与有效性检查立即更新，也支持为表头不规范的表格从零建立映射。计提率写法可显式选择自动 / 小数（0.85=85%）/ 百分数（0.85=0.85%）；带 % 的值始终按百分数解析。
 - **三阶段确定性流水线 + 实时画布**：Agent A 校验勾稽 → Agent B 盲算 M0/M1（不使用披露字段）→ Agent C 判卷对比 → 生成交付物。画布节点、连线标签、进度脉冲由真实 SSE 事件驱动；点击任意节点可查看输入、公式、逐家明细与口径。Agent A/B/C 是代码角色而非 LLM 智能体。
 - **交付物**：`outputs/` 下生成 Excel 对比底稿（含复核工单 sheet）、Word 报告、PPT 汇报、Markdown 摘要；差异 > 3pp 自动列复核工单；结果支持网页下载、历史记录回看。
+- **AI 复核意见层**：结果页提供「生成 AI 复核意见」，基于本次结果、校验错误与证据来源生成结构化复核发现/问题/建议/局限（配置 AI 时用模型生成，未配置或失败时回退确定性规则意见），并导出独立的 `AI复核意见_*.md`；只引用已有数字，不修改任何计量结果，前端和下载内容均带免责声明。
 - **桌面启动**：`ECL计量Agent.exe`（onedir 绿色版）自动选空闲端口（8765–8785）、已启动则直接打开浏览器；服务只监听 `127.0.0.1`。
 
 ![回测实验室](docs/screenshots/05-backtest.png)
@@ -29,7 +30,7 @@
 
 ### 方式一：Windows（推荐）
 
-- **安装版（推荐）**：到 [Releases](https://github.com/bigbrother303/ecl-agent/releases) 下载并双击 **`ECL-Agent-Setup-3.2.1.exe`**，按向导安装（无需管理员权限）；完成后自动创建桌面与开始菜单快捷方式，并启动 `ECL计量Agent.exe`。
+- **安装版（推荐）**：到 [Releases](https://github.com/bigbrother303/ecl-agent/releases) 下载并双击 **`ECL-Agent-Setup-3.3.0.exe`**，按向导安装（无需管理员权限）；完成后自动创建桌面与开始菜单快捷方式，并启动 `ECL计量Agent.exe`。
 - **绿色版**：下载 **`ECL-Agent-windows-x64.zip`**，解压后双击 `ECL计量Agent.exe` 即可（免安装，便于放到 U 盘或共享目录）。
 1. 启动后会打开本地页面 `http://127.0.0.1:8765`。
 2. 默认进入「证据工作区」：可点击「载入示例工作区」体验表格片段 + 文字标注的 AI 抽取；或切到「单表映射」拖入已整理好的 Excel/CSV（也可点击「载入示例数据」）。
@@ -153,7 +154,7 @@ ecl-agent/
 pytest -q
 ```
 
-覆盖：数值金标准回归（模板 4 行 + 历史 163 个数字年份行；M0 等字段 legacy 校验与老版本一致，前瞻因子按显著性修复后更新金标准，见 `tests/golden.json`）、前瞻因子显著性门槛、2000 行缓存性能、2026H1 半年报年份、非标准中文表头/英文表头/合并档/元与万元/计提率 auto·decimal·percent/CSV 编码、手动映射、证据工作区（文档解析、规则/AI 抽取、SSE 抽取进度流、来源文件名/证据摘录弱校验、单位缺失与六档/合并档冲突校验、合并去重、候选记录在线编辑/删除/重新校验、确认后计量、`prefer_input` 优先使用证据披露值、`ECL_ANSWER_KEY` 外部文件）、报告证据来源附录（Excel/Word/Markdown）、回测实验室（当前口径 + 公司迁徙率收缩 + Huber 稳健回归对照 + Excel/Markdown 导出与下载）、AI mock 请求与重试/回退/跨 origin 重定向保护、API Key 不回显/不跨主机复用/重定向保护、Host/Origin 校验、跨站 GET/iframe 拦截、文件上传与路径穿越、内置 llama.cpp 本地模型（假服务真实子进程启动/配置恢复/崩溃恢复/模型导入安全）、SSE 流水线事件顺序、下载与历史、报告与工单、桌面端口辅助。本地 `pytest` 当前 **85 passed**；方法契约见 [docs/Agent提示词与工作流契约.md](docs/Agent提示词与工作流契约.md)，详见 [docs/测试与验证记录.md](docs/测试与验证记录.md)。
+覆盖：数值金标准回归（模板 4 行 + 历史 163 个数字年份行；M0 等字段 legacy 校验与老版本一致，前瞻因子按显著性修复后更新金标准，见 `tests/golden.json`）、前瞻因子显著性门槛、2000 行缓存性能、2026H1 半年报年份、非标准中文表头/英文表头/合并档/元与万元/计提率 auto·decimal·percent/CSV 编码、手动映射、证据工作区（文档解析、规则/AI 抽取、SSE 抽取进度流、来源文件名/证据摘录弱校验、单位缺失与六档/合并档冲突校验、合并去重、AI 复核意见层（AI mock/规则兜底/文件输出/API）、候选记录在线编辑/删除/重新校验、确认后计量、`prefer_input` 优先使用证据披露值、`ECL_ANSWER_KEY` 外部文件）、报告证据来源附录（Excel/Word/Markdown）、回测实验室（当前口径 + 公司迁徙率收缩 + Huber 稳健回归对照 + Excel/Markdown 导出与下载）、AI mock 请求与重试/回退/跨 origin 重定向保护、API Key 不回显/不跨主机复用/重定向保护、Host/Origin 校验、跨站 GET/iframe 拦截、文件上传与路径穿越、内置 llama.cpp 本地模型（假服务真实子进程启动/配置恢复/崩溃恢复/模型导入安全）、SSE 流水线事件顺序、下载与历史、报告与工单、桌面端口辅助。本地 `pytest` 当前 **89 passed**；方法契约见 [docs/Agent提示词与工作流契约.md](docs/Agent提示词与工作流契约.md)，详见 [docs/测试与验证记录.md](docs/测试与验证记录.md)。
 
 **与老版本的行为差异**：
 1. 修复老版本遇到 `2026H1` 时 `int('2026H1')` 崩溃的问题；
@@ -189,7 +190,7 @@ pip install -r requirements.txt pyinstaller
 pyinstaller --noconfirm --clean ECL-Agent.spec
 python scripts/package.py
 # 产物：dist\ECL-Agent-windows-x64.zip
-# 安装包（需 Inno Setup 6）：ISCC.exe installer\ecl-agent.iss → dist\ECL-Agent-Setup-3.2.1.exe
+# 安装包（需 Inno Setup 6）：ISCC.exe installer\ecl-agent.iss → dist\ECL-Agent-Setup-3.3.0.exe
 ```
 
 本地 Linux 构建：

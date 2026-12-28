@@ -143,6 +143,7 @@
     $$('.chip-btn[data-preset]').forEach((b) => b.addEventListener('click', () => applyPreset(b.dataset.preset)));
     $('#btnTestAI').addEventListener('click', testAI);
     $('#btnSaveSettings').addEventListener('click', saveSettings);
+    $('#btnRunAdvice').addEventListener('click', runAdvice);
     $('#btnImportGguf').addEventListener('click', () => $('#llmGgufInput').click());
     $('#llmGgufInput').addEventListener('change', () => {
       const f = $('#llmGgufInput').files[0];
@@ -839,6 +840,12 @@
     const box = $('#issuesBox');
     if (issues.length) { box.hidden = false; box.innerHTML = issues.join('<br>'); } else { box.hidden = true; box.innerHTML = ''; }
 
+    // 复核意见区重置
+    $('#adviceBody').innerHTML = '';
+    $('#adviceStatus').textContent = '';
+    const advBtn = $('#btnRunAdvice');
+    if (advBtn) { advBtn.disabled = false; advBtn.textContent = hasAI() ? '生成 AI 复核意见' : '生成复核意见（规则兜底）'; }
+
     // 下载
     const dl = [];
     Object.keys(OUTPUT_META).forEach((k) => {
@@ -1206,6 +1213,54 @@
       msg.className = 'test-result bad';
       msg.textContent = e.message || '停止失败';
     }
+  }
+
+  async function runAdvice() {
+    const btn = $('#btnRunAdvice');
+    const status = $('#adviceStatus');
+    const body = $('#adviceBody');
+    btn.disabled = true;
+    status.textContent = hasAI() ? `正在调用 ${S.settings.ai_model} 生成复核意见…` : '未配置 AI，将使用规则兜底生成复核意见…';
+    body.innerHTML = '';
+    try {
+      const res = await api('/api/advice/run', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ job_id: S.ingest ? S.ingest.job_id : null }),
+      });
+      if (!res.ok) throw new Error(res.error || '生成失败');
+      renderAdvice(res.advice || {}, res.file);
+      status.textContent = '';
+    } catch (e) {
+      status.textContent = '';
+      body.innerHTML = `<div class="warn-item">${esc(e.message || '生成复核意见失败')}</div>`;
+    } finally { btn.disabled = false; }
+  }
+
+  function renderAdvice(ad, file) {
+    const body = $('#adviceBody');
+    const sevLabel = { high: '高', medium: '中', low: '低' };
+    const list = (title, arr) => {
+      if (!arr || !arr.length) return '';
+      return `<h4 class="drawer-h">${esc(title)}</h4><ul>${arr.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>`;
+    };
+    let html = '';
+    if (file) html += `<div class="downloads" style="margin:0 0 8px"><a class="dl-btn" href="/api/download?name=${encodeURIComponent(file)}"><span class="ext">MD</span>下载复核意见 Markdown</a></div>`;
+    const modeText = ad.mode === 'ai' ? `AI 生成（${ad.model || ''}）` : '规则兜底（未配置 AI 或 AI 调用失败）';
+    html += `<div class="card-sub" style="margin-bottom:6px">生成时间：${esc(ad.generated_at || '')} · 方式：${esc(modeText)}</div>`;
+    if (ad.ai_error) html += `<div class="warn-item" style="margin-bottom:8px">AI 调用提示：${esc(ad.ai_error)}</div>`;
+    html += `<div class="advice-summary">${esc(ad.summary || '')}</div>`;
+    (ad.findings || []).forEach((f) => {
+      const refs = (f.evidence_refs || []).length ? `<div class="advice-refs">证据引用：${esc(f.evidence_refs.join('；'))}</div>` : '';
+      html += `<div class="advice-finding">
+        <div class="adv-head"><span class="advice-sev ${esc(f.severity || 'medium')}">${esc(sevLabel[f.severity] || f.severity || '中')}</span>
+          <b>${esc(f.company || '')} ${esc(f.year || '')} · ${esc(f.title || '')}</b></div>
+        <div>${esc(f.detail || '')}</div>${refs}</div>`;
+    });
+    html += list('需向复核人确认', ad.review_questions);
+    html += list('建议动作', ad.suggested_actions);
+    html += list('局限', ad.limitations);
+    html += `<div class="advice-disclaimer">${esc(ad.disclaimer || '本意见仅作辅助复核参考，不改变任何计量数字。')}</div>`;
+    body.innerHTML = html;
   }
 
   async function openHistory() {
