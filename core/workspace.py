@@ -355,15 +355,34 @@ def heuristic_extract(docs: list[dict], doc_paths: dict[str, Path]) -> dict:
                 df = res['df']
                 info = res['info']
                 mapping = res['mapping']
+                raw_rows = []
+                sheet_preview = doc.get('sheets')
+                if not sheet_preview and path is not None and path.exists():
+                    try:
+                        sheet_preview = read_document(path, doc['display_name']).get('sheets') or []
+                    except Exception:  # noqa: BLE001
+                        sheet_preview = []
+                for sh in sheet_preview or []:
+                    for row in sh.get('rows') or []:
+                        raw_rows.append([str(c) for c in row])
                 for i, (_, r) in enumerate(df.iterrows()):
                     rec = {k: r.get(k) for k in FIELD_KEYS if k in df.columns and pd.notna(r.get(k))}
+                    code_s, name_s = str(r.get('code') or ''), str(r.get('name') or '')
+                    year_s = str(r.get('year') or '')
+                    raw_quote = ''
+                    for row in raw_rows:
+                        joined = ' | '.join(x for x in row if x)
+                        if code_s and code_s in row and (not name_s or name_s in row):
+                            if not year_s or any(year_s[:4] in x for x in row if '年' in x or '-' in x):
+                                raw_quote = '表格行：' + joined
+                                break
                     rec.update({
-                        'code': str(r.get('code') or ''), 'name': str(r.get('name') or ''),
-                        'year': str(r.get('year') or ''),
+                        'code': code_s, 'name': name_s,
+                        'year': year_s,
                         'unit': '千元', 'rate_unit': info.get('rate_unit') or 'auto',
                         'source_file': doc['display_name'],
                         'source_locator': f"{info.get('sheet')}!第{int(r.get('_src_row') or (info.get('header_row', 1) + 1 + i))}行",
-                        'evidence_quote': '表格行：' + ' | '.join(str(x) for x in list(r.values)[:8]),
+                        'evidence_quote': raw_quote or ('表格行：' + ' | '.join(str(x) for x in list(r.values)[:8])),
                         'confidence': 0.72,
                     })
                     # 表格已经由 smart_ingest 归一化为千元/小数，直接标记 normalized 避免二次换算
@@ -417,6 +436,16 @@ def _norm_for_match(text: str) -> str:
     return s
 
 
+def _quote_numbers(text: str) -> list[str]:
+    """从原始摘录/原文提取完整数字（含千分位与小数），避免去空格后与中文标签数字粘连。"""
+    out = []
+    for m in re.findall(r'\d[\d,]*(?:\.\d+)?', str(text or '')):
+        n = m.replace(',', '').rstrip('.')
+        if len(n) >= 2:
+            out.append(n)
+    return out
+
+
 def _quote_supported(quote: str, doc_text: str) -> bool:
     q = _norm_for_match(quote)
     if len(q) < 4:
@@ -424,13 +453,10 @@ def _quote_supported(quote: str, doc_text: str) -> bool:
     d = _norm_for_match(doc_text)
     if q in d:
         return True
-    nums = [n.rstrip('.') for n in re.findall(r'\d[\d.]*', q) if len(n.rstrip('.')) >= 2]
+    nums = _quote_numbers(quote)
     if nums:
-        dnums = [n.rstrip('.') for n in re.findall(r'\d[\d.]*', d) if len(n.rstrip('.')) >= 2]
-        if dnums and all(any(n in x or x in n for x in dnums) for n in nums):
-            return True
-        # 摘录包含数字但无法在原文中找到：不能只凭文字重合放行
-        return False
+        dnums = set(_quote_numbers(doc_text))
+        return all(n in dnums for n in nums)
     toks = re.findall(r'[\u4e00-\u9fff]{2,}|[a-z0-9]{2,}', q)
     if toks:
         hit = sum(1 for t in toks if t in d)

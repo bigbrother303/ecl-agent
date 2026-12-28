@@ -441,3 +441,13 @@ def test_six_buckets_with_consistent_merged_bucket_is_cleared(tmp_path):
     assert rec['age_3py_merged'] is None
     assert rec['status'] == 'ready', rec['issues']
     assert rec['ar_total'] == pytest.approx(272180.2308)
+
+
+def test_quote_supported_combined_rows_with_chinese_labels():
+    doc = ('1 年以内（含 1 年） 9,249,128,810.02\n3 年以上 79,807,480.29\n'
+           '3至 4年 48,247,603.02\n4至 5年 0.00\n5 年以上 31,559,877.27\n合计 9,350,615,229.44\n')
+    q1 = '1 年以内（含 1 年） 9,249,128,810.02 …… 合计 9,350,615,229.44'
+    q2 = '3 年以上 79,807,480.29；3至 4年 48,247,603.02；4至 5年 0.00；5 年以上 31,559,877.27'
+    assert ws._quote_supported(q1, doc)
+    assert ws._quote_supported(q2, doc)
+    assert not ws._quote_supported('3 年以上 79,807,480.29；5 年以上 99,999,999.99', doc)
