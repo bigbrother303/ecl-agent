@@ -85,7 +85,26 @@ def _docx_table(headers: list[str], rows: list[list], *, widths: list[int] | Non
     return ''.join(out)
 
 
-def _write_docx_stdlib(results: list[dict], orders: list[dict], docx_path: Path) -> None:
+def _evidence_flat(evidence: list[dict] | None) -> list[dict]:
+    rows = []
+    for rec in evidence or []:
+        srcs = rec.get('sources') or []
+        if not srcs:
+            srcs = [{}]
+        for src in srcs:
+            rows.append({
+                '股票代码': rec.get('code') or '', '公司': rec.get('name') or '',
+                '年份': rec.get('year') or '',
+                '确认披露值(%)': round(rec['disclosed_comp_rate'] * 100, 2) if isinstance(rec.get('disclosed_comp_rate'), (int, float)) else None,
+                '确认核销(千元)': rec.get('actual_writeoff'),
+                '来源文件': src.get('file') or '', '定位': src.get('locator') or '',
+                '证据摘录': src.get('quote') or '',
+                '置信度': rec.get('confidence'), '备注': rec.get('notes') or '',
+            })
+    return rows
+
+
+def _write_docx_stdlib(results: list[dict], orders: list[dict], docx_path: Path, evidence: list[dict] | None = None) -> None:
     """不依赖 python-docx 的最小 OOXML 生成器（本机无 python-docx 或安装失败时兜底）。
 
     用 zipfile + XML 手写 WordprocessingML，Word / WPS / LibreOffice 均可打开。
@@ -117,6 +136,15 @@ def _write_docx_stdlib(results: list[dict], orders: list[dict], docx_path: Path)
               '行业平均基准：同年全样本公司自披露综合计提率的均值（仅判卷阶段使用）。',
               '综合计提率（存量、全周期）与次年实际核销率（流量、单年）口径不同，不宜直接相减比较。']:
         body.append(_docx_para('• ' + s, size=20, after=60))
+    ev_rows = _evidence_flat(evidence)
+    if ev_rows:
+        body.append(_docx_para('四、证据来源附录', bold=True, size=26, before=160, after=100))
+        rows = []
+        for e in ev_rows:
+            rows.append([e['公司'], str(e['年份']), e['来源文件'],
+                         (str(e['定位']) + (' / ' + str(e['证据摘录'])[:120] if e['证据摘录'] else ''))])
+        body.append(_docx_table(['公司', '年份', '来源文件', '定位 / 证据摘录'], rows,
+                                widths=[1500, 800, 1900, 3800]))
     sect = ('<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>'
             '<w:pgMar w:top="1440" w:right="1200" w:bottom="1440" w:left="1200" '
             'w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>')
@@ -141,10 +169,11 @@ def _write_docx_stdlib(results: list[dict], orders: list[dict], docx_path: Path)
         zf.writestr('word/document.xml', document)
 
 
-def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts: str) -> dict:
+def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts: str, evidence: list[dict] | None = None) -> dict:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     df = pd.DataFrame([_fmt_row(r) for r in results]) if results else pd.DataFrame()
+    ev_df = pd.DataFrame(_evidence_flat(evidence)) if evidence else pd.DataFrame()
 
     # 复核工单
     orders = []
@@ -177,6 +206,8 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
             ['公司披露值', '公司年报自披露坏账准备/综合计提率'],
         ], columns=['项目', '说明'])
         info.to_excel(xw, sheet_name='说明', index=False)
+        if len(ev_df):
+            ev_df.to_excel(xw, sheet_name='证据来源', index=False)
     # 列宽美化
     try:
         from openpyxl import load_workbook
@@ -216,6 +247,16 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
         lines += ['', '## 三、输入校验错误', '']
         for e in errors:
             lines.append(f"- 第 {e.get('row')} 行 {e.get('code')} {e.get('year')}：{e.get('error')}")
+    if len(ev_df):
+        lines += ['', '## 证据来源附录', '']
+        lines.append('| 公司 | 代码 | 年份 | 确认披露值 | 来源文件 | 定位 | 证据摘录 | 置信度 |')
+        lines.append('|---|---|---|---:|---|---|---|---:|')
+        for _, e in ev_df.iterrows():
+            q = str(e['证据摘录'] or '').replace('|', '\\|').replace('\n', ' ')
+            lines.append(f"| {e['公司']} | {e['股票代码']} | {e['年份']} | "
+                         f"{str(e['确认披露值(%)']) + '%' if e['确认披露值(%)'] is not None else '—'} | "
+                         f"{e['来源文件']} | {e['定位']} | {q} | "
+                         f"{str(e['置信度']) if e['置信度'] is not None else '—'} |")
     lines += ['', '## 口径提醒', '',
               '1. 综合计提率为存量、全周期口径，次年实际核销为单年流量口径，二者口径不同，不宜直接相减作为优劣判断。',
               '2. 本流程 Agent A/B 不读取公司披露值；仅 Agent C 判卷阶段读取判分参考数据。',
@@ -256,10 +297,22 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
                   '行业平均基准：同年全样本公司自披露综合计提率的均值（仅判卷阶段使用）。',
                   '综合计提率（存量、全周期）与次年实际核销率（流量、单年）口径不同，不宜直接相减比较。']:
             doc.add_paragraph(s, style='List Bullet')
+        ev_rows = _evidence_flat(evidence)
+        if ev_rows:
+            doc.add_heading('四、证据来源附录', level=1)
+            t2 = doc.add_table(rows=1, cols=4)
+            t2.style = 'Table Grid'
+            for i, h in enumerate(['公司', '年份', '来源文件', '定位 / 证据摘录']):
+                t2.rows[0].cells[i].text = h
+            for e in ev_rows:
+                cells = t2.add_row().cells
+                cells[0].text = str(e['公司']); cells[1].text = str(e['年份'])
+                cells[2].text = str(e['来源文件'])
+                cells[3].text = str(e['定位']) + ((' / ' + str(e['证据摘录'])[:160]) if e['证据摘录'] else '')
         doc.save(docx_path)
     except Exception:
         try:
-            _write_docx_stdlib(results, orders, docx_path)
+            _write_docx_stdlib(results, orders, docx_path, evidence)
         except Exception:
             _log_report_failure(out_dir, 'Word', traceback.format_exc())
             docx_path = None
@@ -289,6 +342,13 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
                 diff = r.get('diff_m0_vs_disclosed_pp')
                 diff_txt = f"{diff:+.2f}pp" if isinstance(diff, (int, float)) else '—（未收录披露值）'
                 tf.add_paragraph().text = f"{r['name']} {r['year']}：盲算 {p(r['m0_rate'])} / 公司 {p(r['disclosed_rate'])} / 差 {diff_txt}"
+        ev_rows = _evidence_flat(evidence)
+        if ev_rows:
+            slide = prs.slides.add_slide(prs.slide_layouts[1])
+            slide.shapes.title.text = '证据来源附录'
+            tf = slide.placeholders[1].text_frame
+            for e in ev_rows[:6]:
+                tf.add_paragraph().text = f"{e['公司']} {e['年份']}：{e['来源文件']} / {e['定位']}"
         slide = prs.slides.add_slide(prs.slide_layouts[1])
         slide.shapes.title.text = '局限与诚实结论'
         tf = slide.placeholders[1].text_frame

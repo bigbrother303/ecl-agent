@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import urllib.parse
 from pathlib import Path
 
 import pandas as pd
@@ -152,3 +153,77 @@ def test_workspace_api_flow_sample_confirm_run_and_backtest(api_server):
     # 清空工作区
     code, cleared = http_json(base + '/api/workspace/clear', {})
     assert cleared['docs'] == [] and cleared['records'] == []
+
+
+def test_workspace_extract_stream_record_edit_delete_and_evidence_reports(api_server):
+    base = api_server['base']
+    # 载入示例工作区，用 SSE 流式抽取（临时配置无 AI -> 规则兜底）
+    code, sample = http_json(base + '/api/workspace/sample', {})
+    assert sample['ok'] is True and len(sample['docs']) == 2
+    events = collect_sse(base + '/api/workspace/extract/stream', timeout=30)
+    stages = [e.get('stage') for e in events]
+    assert 'read_docs' in stages and 'validate' in stages and 'done' in stages and stages[-1] == 'finished'
+    payload = events[-1]['payload']
+    assert payload['mode'] == 'rules' and len(payload['records']) == 2
+    recs = payload['records']
+    r0 = [r for r in recs if r['code'] == '000157'][0]
+    # 编辑成不合法的应收合计 -> 重新校验标记 needs_review 且未确认
+    code, upd = http_json(base + '/api/workspace/record/update', {'id': r0['id'], 'patch': {'ar_total': '100'}})
+    assert upd['ok'] is True
+    edited = [r for r in upd['records'] if r['id'] == r0['id']][0]
+    assert edited['status'] == 'needs_review' and edited['confirmed'] is False
+    assert any('六档' in i or '账龄' in i for i in edited['issues'])
+    # 改回正确值 -> ready
+    code, upd2 = http_json(base + '/api/workspace/record/update', {'id': r0['id'], 'patch': {'ar_total': '28874158.02'}})
+    edited2 = [r for r in upd2['records'] if r['id'] == r0['id']][0]
+    assert edited2['status'] == 'ready' and edited2['confirmed'] is False
+    # 确认并删除另一条记录
+    code, conf = http_json(base + '/api/workspace/confirm', {'ids': [r0['id']], 'confirmed': True})
+    assert conf['summary_counts']['confirmed_count'] == 1
+    other_id = [r['id'] for r in conf['records'] if r['id'] != r0['id']][0]
+    code, deleted = http_json(base + '/api/workspace/record/delete', {'id': other_id})
+    assert deleted['ok'] is True and len(deleted['records']) == 1 and deleted['records'][0]['id'] == r0['id']
+    # 运行工作区并检查报告证据附录
+    code, job = http_json(base + '/api/workspace/run', {})
+    assert job['ok'] is True
+    evs = collect_sse(f"{base}/api/run/stream?job={job['job_id']}")
+    res = evs[-1]['result']
+    assert res['n_valid'] == 1 and len(res['results']) == 1
+    xlsx = api_server['out'] / res['outputs']['excel']
+    md = api_server['out'] / res['outputs']['markdown']
+    docx = api_server['out'] / res['outputs']['docx']
+    sheets = pd.ExcelFile(xlsx).sheet_names
+    assert '证据来源' in sheets
+    ev_df = pd.read_excel(xlsx, sheet_name='证据来源')
+    assert '账龄片段_2024.csv' in ' '.join(ev_df['来源文件'].astype(str).tolist())
+    assert '证据摘录' in ev_df.columns
+    md_text = md.read_text(encoding='utf-8')
+    assert '证据来源附录' in md_text and '账龄片段_2024.csv' in md_text
+    if docx.exists():
+        import zipfile
+        with zipfile.ZipFile(docx) as zf:
+            xml = zf.read('word/document.xml').decode('utf-8')
+        assert '证据来源附录' in xml and '账龄片段_2024.csv' in xml
+
+
+def test_backtest_alternatives_and_exports_api(api_server):
+    base = api_server['base']
+    code, bt = http_json(base + '/api/backtest/run', {'start_year': 2022, 'end_year': 2025})
+    assert code == 200 and bt['ok'] is True
+    res = bt['result']
+    s = res['summary']
+    for k in ['mae_m0_shrunk_pp', 'corr_m0_shrunk_disclosed', 'mae_robust_m1_pp', 'corr_robust_m1_disclosed']:
+        assert k in s
+    assert s['mae_m0_shrunk_pp'] is not None and s['mae_robust_m1_pp'] is not None
+    assert 'exports' in res and res['exports']['xlsx'].startswith('backtests/')
+    # 个股明细包含替代模型字段
+    c0 = res['cases'][0]
+    assert 'm0_shrunk_rate' in c0 and 'robust_m1_rate' in c0 and 'robust_factor' in c0
+    # 导出文件可下载，Excel 包含各 sheet
+    code, body, headers = http_request(base + '/api/download?name=' + urllib.parse.quote(res['exports']['xlsx']))
+    assert code == 200 and len(body) > 1000
+    assert 'attachment' in headers.get('Content-Disposition', '')
+    out_xlsx = api_server['out'] / res['exports']['xlsx']
+    assert set(['配置', '摘要', '分年度', '个股明细', '口径']) <= set(pd.ExcelFile(out_xlsx).sheet_names)
+    code, md_body, _ = http_request(base + '/api/download?name=' + urllib.parse.quote(res['exports']['markdown']))
+    assert code == 200 and b'#' in md_body and len(md_body) > 500

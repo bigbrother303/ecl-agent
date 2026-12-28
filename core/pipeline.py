@@ -626,7 +626,7 @@ def run_pipeline(input_path, out_dir: str | Path | None = None, base: Path = BAS
         from .report_gen import generate_reports
     except ImportError:
         from report_gen import generate_reports  # type: ignore
-    outputs = generate_reports(c, errors, out_dir, ts)
+    outputs = generate_reports(c, errors, out_dir, ts, evidence=(meta or {}).get('evidence'))
     emit('reports', 'done', outputs={k: str(v) if v else None for k, v in outputs.items()},
          message='交付物已生成')
 

@@ -1146,6 +1146,15 @@
     $('#btnWsRun').addEventListener('click', runWorkspace);
 
     $('#btnRunBacktest').addEventListener('click', runBacktest);
+    $('#wsLedgerTable').addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      if (btn.classList.contains('ws-edit')) openRecordModal(btn.dataset.id);
+      else if (btn.classList.contains('ws-del')) deleteRecord(btn.dataset.id);
+    });
+    $('#btnSaveRecord').addEventListener('click', saveRecordEdit);
+    $$('[data-close="recordModal"]').forEach((b) => b.addEventListener('click', () => { $('#recordModal').hidden = true; }));
+    $('#recordModal').addEventListener('click', (e) => { if (e.target === $('#recordModal')) $('#recordModal').hidden = true; });
   }
 
   async function loadWorkspace() {
@@ -1181,18 +1190,108 @@
     finally { busy(false); }
   }
 
-  async function extractWorkspace() {
+  function extractWorkspace() {
     if (!S.ws || !(S.ws.docs || []).length) { toast('请先上传或载入工作区文件', 'err'); return; }
+    if (S.wsExtracting) return;
+    S.wsExtracting = true;
+    const prog = $('#wsProgress'), txt = $('#wsProgressText');
+    prog.hidden = false;
+    prog.querySelector('.spinner').style.display = '';
+    txt.textContent = '正在连接抽取进度流…';
+    $('#btnWsExtract').disabled = true;
+    const finish = () => {
+      S.wsExtracting = false;
+      $('#btnWsExtract').disabled = !(S.ws && (S.ws.docs || []).length);
+      if (S.wsEs) { try { S.wsEs.close(); } catch (e) {} S.wsEs = null; }
+    };
+    const es = new EventSource('/api/workspace/extract/stream?t=' + Date.now());
+    S.wsEs = es;
+    let gotDone = false;
+    es.onmessage = (m) => {
+      let ev;
+      try { ev = JSON.parse(m.data); } catch (e) { return; }
+      if (ev.stage === 'finished') {
+        gotDone = true;
+        finish();
+        prog.querySelector('.spinner').style.display = 'none';
+        txt.textContent = (ev.ok ? '抽取完成。' : '抽取失败。');
+        if (ev.ok && ev.payload) {
+          S.ws = ev.payload;
+          renderWorkspace();
+          prog.hidden = true;
+          if (ev.payload.mode === 'rules' && ev.payload.ai_error) toast('AI 抽取失败，已回退规则抽取：' + ev.payload.ai_error, 'err');
+          else if (ev.payload.mode === 'ai') toast('AI 抽取完成，请在底稿中核对并确认', 'ok');
+          else toast('抽取完成，请在底稿中核对并确认', 'ok');
+        } else {
+          toast(ev.message || '抽取失败', 'err');
+        }
+        return;
+      }
+      if (ev.stage === 'error') {
+        finish();
+        prog.hidden = true;
+        toast('抽取出错：' + (ev.message || '未知错误'), 'err');
+        return;
+      }
+      if (ev.message) txt.textContent = ev.message;
+    };
+    es.onerror = () => {
+      if (!gotDone) {
+        finish();
+        prog.hidden = true;
+        toast('与本地抽取服务的连接中断，请重试', 'err');
+        loadWorkspace().catch(() => {});
+      }
+    };
+  }
+
+  function openRecordModal(id) {
+    const r = ((S.ws && S.ws.records) || []).find((x) => x.id === id);
+    if (!r) { toast('记录不存在', 'err'); return; }
+    S.editingRecordId = id;
+    const setv = (sel, v) => { $(sel).value = (v === null || v === undefined) ? '' : v; };
+    setv('#recCode', r.code); setv('#recName', r.name); setv('#recYear', r.year);
+    setv('#recArTotal', r.ar_total); setv('#recAge1', r.age_1y); setv('#recAge12', r.age_1_2y);
+    setv('#recAge23', r.age_2_3y); setv('#recAge34', r.age_3_4y); setv('#recAge45', r.age_4_5y);
+    setv('#recAge5py', r.age_5py); setv('#recAge3py', r.age_3py_merged);
+    setv('#recRate', r.disclosed_comp_rate); setv('#recWriteoff', r.actual_writeoff);
+    $('#recEditMsg').textContent = '';
+    $('#recEditMsg').className = 'test-result';
+    $('#recordModal').hidden = false;
+  }
+
+  async function saveRecordEdit() {
+    const id = S.editingRecordId;
+    if (!id) return;
+    const numval = (sel) => { const v = $(sel).value.trim(); return v === '' ? null : v; };
+    const patch = {
+      code: $('#recCode').value.trim(), name: $('#recName').value.trim(), year: $('#recYear').value.trim(),
+      ar_total: numval('#recArTotal'), age_1y: numval('#recAge1'), age_1_2y: numval('#recAge12'),
+      age_2_3y: numval('#recAge23'), age_3_4y: numval('#recAge34'), age_4_5y: numval('#recAge45'),
+      age_5py: numval('#recAge5py'), age_3py_merged: numval('#recAge3py'),
+      disclosed_comp_rate: numval('#recRate'), actual_writeoff: numval('#recWriteoff'),
+    };
     try {
-      busy(true, hasAI() ? `AI（${S.settings.ai_model}）正在阅读工作区文档并抽取候选底稿…` : '正在用规则抽取候选底稿…', '跨文件读取、归并公司-年份并生成来源引用；数值会由本地代码校验');
-      const res = await api('/api/workspace/extract', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-      if (!res.ok) throw new Error(res.error || '抽取失败');
+      const res = await api('/api/workspace/record/update', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, patch }) });
+      if (!res.ok) throw new Error(res.error || '保存失败');
       S.ws = res; renderWorkspace();
-      if (res.mode === 'rules' && res.ai_error) toast('AI 抽取失败，已回退规则抽取：' + res.ai_error, 'err');
-      else if (res.mode === 'ai') toast('AI 抽取完成，请在底稿中核对并确认', 'ok');
-      else toast('抽取完成，请在底稿中核对并确认', 'ok');
-    } catch (e) { toast(e.message || '抽取失败', 'err'); }
-    finally { busy(false); }
+      $('#recordModal').hidden = true;
+      const n = res.record || {};
+      toast((n.status === 'ready' ? '已保存并重新校验通过，请重新确认' : '已保存，记录仍需复核'), n.status === 'ready' ? 'ok' : '');
+    } catch (e) {
+      $('#recEditMsg').textContent = e.message || '保存失败';
+      $('#recEditMsg').className = 'test-result bad';
+    }
+  }
+
+  async function deleteRecord(id) {
+    if (!confirm('确认删除这条候选记录？此操作不会删除已上传的源文件。')) return;
+    try {
+      const res = await api('/api/workspace/record/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
+      if (!res.ok) throw new Error(res.error || '删除失败');
+      S.ws = res; renderWorkspace();
+      toast('记录已删除', 'ok');
+    } catch (e) { toast(e.message || '删除失败', 'err'); }
   }
 
   async function clearWorkspace() {
@@ -1253,9 +1352,9 @@
     $('#wsLedgerSub').textContent = `${records.length} 条记录，${counts.confirmed_count || 0} 条已确认`;
     const tbl = $('#wsLedgerTable');
     if (!records.length) {
-      tbl.innerHTML = '<tr><td style="text-align:center;color:var(--dim)">暂无候选记录。上传片段后点击「AI 抽取候选底稿」。</td></tr>';
+      tbl.innerHTML = '<tr><td colspan="13" style="text-align:center;color:var(--dim)">暂无候选记录。上传片段后点击「AI 抽取候选底稿」；也可逐条编辑或删除候选记录。</td></tr>';
     } else {
-      let html = '<tr><th>选</th><th>状态</th><th>公司</th><th>代码</th><th>年份</th><th>应收(千元)</th><th>计提率</th><th>核销</th><th>置信度</th><th>来源</th><th>证据摘录</th><th>校验问题</th></tr>';
+      let html = '<tr><th>选</th><th>状态</th><th>公司</th><th>代码</th><th>年份</th><th>应收(千元)</th><th>计提率</th><th>核销</th><th>置信度</th><th>来源</th><th>证据摘录</th><th>校验问题</th><th>操作</th></tr>';
       records.forEach((r) => {
         const ready = r.status === 'ready';
         const src = (r.sources || []).map((x) => `${x.file || ''}${x.locator ? ' / ' + x.locator : ''}${x.missing ? '（来源缺失）' : ''}`).join('；');
@@ -1273,6 +1372,7 @@
           <td class="ev-source">${esc(src || '—')}</td>
           <td class="ev-quote">${esc(r.evidence_quote || '—')}</td>
           <td class="ws-issue">${esc((r.issues || []).join('；') || '—')}</td>
+          <td class="nowrap"><button class="link-btn ws-edit" data-id="${esc(r.id)}">编辑</button> · <button class="link-btn ws-del" data-id="${esc(r.id)}">删除</button></td>
         </tr>`;
       });
       tbl.innerHTML = html;
@@ -1311,21 +1411,29 @@
       <div class="sum-tile"><b>${fmtPp(s.mae_m0_pp)}</b><span>M0 平均绝对误差</span></div>
       <div class="sum-tile"><b>${fmtPp(s.mae_hist_pp)}</b><span>历史均值基准 MAE</span></div>
       <div class="sum-tile"><b>${fmtPp(s.mae_industry_pp)}</b><span>M0 vs 行业均值</span></div>
+      <div class="sum-tile"><b>${fmtPp(s.mae_m0_shrunk_pp)}</b><span>公司迁徙率收缩 M0 MAE</span></div>
+      <div class="sum-tile"><b>${fmtPp(s.mae_robust_m1_pp)}</b><span>稳健回归 M1 MAE（实验）</span></div>
       <div class="sum-tile"><b>${fmtCorr(s.corr_m0_disclosed)}</b><span>M0−披露相关系数</span></div>
       <div class="sum-tile"><b>${s.n_significant_years || 0} / ${s.n_fallback_years || 0}</b><span>前瞻显著 / 回退年度样本</span></div>`;
+    const ex = result.exports || {};
+    const dl = [];
+    if (ex.xlsx) dl.push(`<a class="dl-btn" href="/api/download?name=${encodeURIComponent(ex.xlsx)}"><span class="ext">XLSX</span>导出回测 Excel</a>`);
+    if (ex.markdown) dl.push(`<a class="dl-btn" href="/api/download?name=${encodeURIComponent(ex.markdown)}"><span class="ext">MD</span>导出回测 Markdown</a>`);
+    $('#btDownloads').hidden = !dl.length;
+    $('#btDownloads').innerHTML = dl.join('');
     $('#btNote').hidden = false;
     $('#btNote').textContent = '说明：本页是当前实现口径的回测。前瞻因子已启用统计显著性门槛，当前样本上斜率不显著，因子回退 1.0，因此 M1=M0；历史研究文档中的 MAE −21.7% 来自未加门槛的旧前瞻因子口径，不与本页数字混用。';
-    let yh = '<tr><th>年份</th><th>样本</th><th>匹配披露</th><th>M0 MAE(pp)</th><th>M1 MAE(pp)</th><th>历史均值 MAE(pp)</th><th>M0 vs 行业均值(pp)</th><th>M0−披露相关系数</th></tr>';
+    let yh = '<tr><th>年份</th><th>样本</th><th>匹配披露</th><th>M0 MAE(pp)</th><th>M1 MAE(pp)</th><th>历史均值 MAE(pp)</th><th>M0 vs 行业均值(pp)</th><th>收缩M0 MAE(pp)</th><th>稳健M1 MAE(pp)</th><th>M0−披露相关系数</th></tr>';
     (result.by_year || []).forEach((y) => {
-      yh += `<tr><td>${esc(y.year)}</td><td>${y.n}</td><td>${y.matched}</td><td>${y.mae_m0 == null ? '—' : Number(y.mae_m0).toFixed(2)}</td><td>${y.mae_m1 == null ? '—' : Number(y.mae_m1).toFixed(2)}</td><td>${y.mae_hist == null ? '—' : Number(y.mae_hist).toFixed(2)}</td><td>${y.mae_industry == null ? '—' : Number(y.mae_industry).toFixed(2)}</td><td>${y.corr_m0_disclosed == null ? '—' : Number(y.corr_m0_disclosed).toFixed(3)}</td></tr>`;
+      yh += `<tr><td>${esc(y.year)}</td><td>${y.n}</td><td>${y.matched}</td><td>${y.mae_m0 == null ? '—' : Number(y.mae_m0).toFixed(2)}</td><td>${y.mae_m1 == null ? '—' : Number(y.mae_m1).toFixed(2)}</td><td>${y.mae_hist == null ? '—' : Number(y.mae_hist).toFixed(2)}</td><td>${y.mae_industry == null ? '—' : Number(y.mae_industry).toFixed(2)}</td><td>${y.mae_m0_shrunk == null ? '—' : Number(y.mae_m0_shrunk).toFixed(2)}</td><td>${y.mae_robust_m1 == null ? '—' : Number(y.mae_robust_m1).toFixed(2)}</td><td>${y.corr_m0_disclosed == null ? '—' : Number(y.corr_m0_disclosed).toFixed(3)}</td></tr>`;
     });
     $('#btYearTable').innerHTML = yh;
     const cases = (result.cases || []).slice().sort((a, b) => Math.abs((b.diff_m0_vs_disclosed_pp || 0)) - Math.abs((a.diff_m0_vs_disclosed_pp || 0)));
     $('#btCaseSub').textContent = `共 ${cases.length} 条，按 |M0−披露| 从大到小排列`;
-    let ch = '<tr><th>公司</th><th>年份</th><th>M0</th><th>M1</th><th>公司披露</th><th>M0−披露(pp)</th><th>历史均值</th><th>历史均值−披露(pp)</th><th>前瞻因子</th><th>因子状态</th></tr>';
+    let ch = '<tr><th>公司</th><th>年份</th><th>M0</th><th>M1</th><th>公司披露</th><th>M0−披露(pp)</th><th>历史均值</th><th>收缩M0</th><th>稳健M1(实验)</th><th>前瞻因子</th><th>因子状态</th></tr>';
     cases.forEach((c) => {
       const fb = c.forward_significant ? '显著' : ({ insufficient_years: '样本不足', missing_macro_current: '缺当期宏观', not_significant: '斜率不显著', invalid_fit: '回归无效' }[c.forward_fallback] || '回退');
-      ch += `<tr><td>${esc(c.name)}</td><td>${esc(c.year)}</td><td>${pct(c.m0_rate)}</td><td>${pct(c.m1_rate)}</td><td>${pct(c.disclosed_rate)}</td><td>${c.diff_m0_vs_disclosed_pp == null ? '—' : pp(c.diff_m0_vs_disclosed_pp)}</td><td>${pct(c.hist_mean_rate)}</td><td>${c.diff_histmean_vs_disclosed_pp == null ? '—' : pp(c.diff_histmean_vs_disclosed_pp)}</td><td>${c.forward_factor == null ? '—' : Number(c.forward_factor).toFixed(3)}</td><td>${fb}</td></tr>`;
+      ch += `<tr><td>${esc(c.name)}</td><td>${esc(c.year)}</td><td>${pct(c.m0_rate)}</td><td>${pct(c.m1_rate)}</td><td>${pct(c.disclosed_rate)}</td><td>${c.diff_m0_vs_disclosed_pp == null ? '—' : pp(c.diff_m0_vs_disclosed_pp)}</td><td>${pct(c.hist_mean_rate)}</td><td>${pct(c.m0_shrunk_rate)}</td><td>${pct(c.robust_m1_rate)}</td><td>${c.forward_factor == null ? '—' : Number(c.forward_factor).toFixed(3)}</td><td>${fb}</td></tr>`;
     });
     $('#btCaseTable').innerHTML = ch;
     $('#btMethodology').innerHTML = '<b>口径与方法：</b><ul>' + (result.methodology || []).map((m) => `<li>${esc(m)}</li>`).join('') + '</ul>';

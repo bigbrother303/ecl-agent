@@ -28,7 +28,7 @@ from email.policy import default as email_default
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = '3.0.0'
+APP_VERSION = '3.1.0'
 IS_WIN = platform.system() == 'Windows'
 IS_MAC = platform.system() == 'Darwin'
 
@@ -88,6 +88,7 @@ JOBS: dict[str, dict] = {}
 JOBS_LOCK = threading.Lock()
 HISTORY_LOCK = threading.Lock()
 WORKSPACE_LOCK = threading.Lock()
+WORKSPACE_EXTRACT_LOCK = threading.Lock()
 SAMPLE_DIR = DATA_DIR / 'workspace_samples'
 
 
@@ -329,6 +330,7 @@ def prepare_workspace_job(state: dict) -> dict:
     }
     res = {
         'df': df, 'file_name': f'证据工作区（{len(df)} 条已确认记录）',
+        'evidence': ecl_workspace.evidence_appendix(state.get('records', [])),
         'mapping': {'sheet': '证据底稿', 'header_row': 1, 'unit': '千元', 'rate_unit': 'auto',
                     'default_year': None, 'columns': {}, 'source': 'workspace',
                     'unit_guessed': False, 'confidence': None,
@@ -468,6 +470,8 @@ def run_job_worker(job: dict, q: 'queue.Queue'):
             'ai_error': res.get('ai_error'),
             'warnings': warnings,
         }
+        if res.get('evidence'):
+            meta['evidence'] = res['evidence']
         q.put({'stage': 'run', 'status': 'running', 'message': f'开始运行：{res["file_name"]}'})
         out = ecl_pipeline.run_pipeline(job['path'], out_dir=OUT_DIR, base=RES_DIR,
                                         progress=cb, prepared_df=df, meta=meta,
@@ -628,6 +632,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({'ok': True, 'history': load_history()})
             if path == '/api/workspace':
                 return self._json(workspace_payload(load_workspace()))
+            if path == '/api/workspace/extract/stream':
+                return self._handle_workspace_extract_stream()
             if path == '/api/backtest':
                 return self._json({'ok': True, 'result': load_backtest_latest()})
             if path == '/api/download':
@@ -658,6 +664,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._handle_workspace_extract()
             if path == '/api/workspace/confirm':
                 return self._handle_workspace_confirm()
+            if path == '/api/workspace/record/update':
+                return self._handle_workspace_record_update()
+            if path == '/api/workspace/record/delete':
+                return self._handle_workspace_record_delete()
             if path == '/api/workspace/run':
                 return self._handle_workspace_run()
             if path == '/api/workspace/clear':
@@ -797,6 +807,105 @@ class Handler(BaseHTTPRequestHandler):
             payload = workspace_payload(state)
         return self._json(payload)
 
+    def _handle_workspace_record_update(self):
+        body = self._read_json_body()
+        rec_id = str(body.get('id') or '')
+        patch = body.get('patch') if isinstance(body.get('patch'), dict) else {}
+        if not rec_id:
+            return self._json({'ok': False, 'error': '缺少记录 id'})
+        with WORKSPACE_LOCK:
+            state = load_workspace()
+            doc_names = {d['display_name'] for d in state.get('docs', [])}
+            recs = state.get('records', [])
+            found = None
+            for i, rec in enumerate(recs):
+                if rec.get('id') == rec_id:
+                    found = ecl_workspace.update_candidate(rec, patch, doc_names)
+                    recs[i] = found
+                    break
+            if found is None:
+                return self._json({'ok': False, 'error': '记录不存在或已被删除'})
+            save_workspace(state)
+            payload = workspace_payload(state)
+        payload['record'] = found
+        return self._json(payload)
+
+    def _handle_workspace_record_delete(self):
+        body = self._read_json_body()
+        rec_id = str(body.get('id') or '')
+        if not rec_id:
+            return self._json({'ok': False, 'error': '缺少记录 id'})
+        with WORKSPACE_LOCK:
+            state = load_workspace()
+            before = len(state.get('records', []))
+            state['records'] = [r for r in state.get('records', []) if r.get('id') != rec_id]
+            if len(state['records']) == before:
+                return self._json({'ok': False, 'error': '记录不存在或已被删除'})
+            save_workspace(state)
+            payload = workspace_payload(state)
+        payload['deleted'] = rec_id
+        return self._json(payload)
+
+    def _handle_workspace_extract_stream(self):
+        """SSE：流式推送工作区阅读/AI 抽取/校验进度，最终事件带完整 payload。"""
+        if not WORKSPACE_EXTRACT_LOCK.acquire(blocking=False):
+            return self._json({'ok': False, 'error': '当前已有一次抽取正在进行，请稍候'})
+        with WORKSPACE_LOCK:
+            state = load_workspace()
+        if not state.get('docs'):
+            WORKSPACE_EXTRACT_LOCK.release()
+            return self._json({'ok': False, 'error': '工作区还没有文件，请先上传表格片段、文字标注或 PDF'})
+        docs_paths = _doc_paths(state)
+        q: 'queue.Queue' = queue.Queue()
+
+        def worker():
+            try:
+                def cb(ev):
+                    q.put(dict(ev))
+                res = ecl_workspace.extract_workspace(state['docs'], docs_paths, load_settings(), progress=cb)
+                with WORKSPACE_LOCK:
+                    cur = load_workspace()
+                    cur['records'] = res.get('records', [])
+                    cur['unresolved'] = res.get('unresolved', [])
+                    cur['mode'] = res.get('mode')
+                    cur['ai_error'] = res.get('ai_error')
+                    cur['summary'] = res.get('summary') or ''
+                    save_workspace(cur)
+                    payload = workspace_payload(cur)
+                q.put({'stage': 'finished', 'ok': True, 'payload': payload})
+            except Exception as e:  # noqa: BLE001
+                log_error('workspace extract stream error:\n' + traceback.format_exc())
+                q.put({'stage': 'error', 'message': str(e)})
+            finally:
+                try:
+                    WORKSPACE_EXTRACT_LOCK.release()
+                except Exception:  # noqa: BLE001
+                    pass
+                q.put(None)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('Connection', 'close')
+        self.send_header('X-Accel-Buffering', 'no')
+        self.end_headers()
+        try:
+            while True:
+                try:
+                    ev = q.get(timeout=15)
+                except queue.Empty:
+                    self.wfile.write(b': keepalive\n\n')
+                    self.wfile.flush()
+                    continue
+                if ev is None:
+                    break
+                self.wfile.write(f'data: {jdumps(ev)}\n\n'.encode('utf-8'))
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def _handle_workspace_confirm(self):
         body = self._read_json_body()
         with WORKSPACE_LOCK:
@@ -865,6 +974,8 @@ class Handler(BaseHTTPRequestHandler):
             if not (2021 <= start <= end <= 2026):
                 return self._json({'ok': False, 'error': '年份范围应为 2021–2026 且 start <= end'})
             res = ecl_backtest.run_backtest(RES_DIR, start, end)
+            exports = ecl_backtest.export_backtest(res, OUT_DIR)
+            res['exports'] = {k: 'backtests/' + Path(v).name for k, v in exports.items()}
             latest, archive = _backtest_files()
             latest.write_text(jdumps(res), encoding='utf-8')
             (archive / f'backtest_{res["timestamp"]}.json').write_text(jdumps(res), encoding='utf-8')

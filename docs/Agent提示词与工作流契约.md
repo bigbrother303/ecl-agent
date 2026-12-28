@@ -28,7 +28,9 @@
 - 入口：`core/workspace.py`；文档读取支持 `.xlsx/.xlsm/.xls/.csv/.txt/.md/.json/.pdf`（PDF 使用 `pdftotext`）。
 - AI 权限：读取当前工作区上传的全部文档、跨文件归并公司-年份、按契约输出候选记录；候选必须带 `source_file/source_locator/evidence_quote/confidence`；不访问工作区外路径，不执行代码或系统命令。AI 不直接写正式底稿，候选记录 `confirmed=False`，用户确认后才可用。
 - 本地校验：来源文件必须属于当前工作区；金额按记录 `unit` 统一换算为千元；计提率按 `rate_unit`（`auto/decimal/percent`）归一为小数；六档/四档勾稽容差 ±2 千元；校验不通过或来源缺失标记 `needs_review`。
+- 在线修正：单条候选记录可编辑字段（金额按千元、计提率按小数）后重新校验，确认状态会重置；也可删除单条候选记录。
 - 运行：确认后的记录组成标准 DataFrame，经 `prefer_input=True` 进入 A/B/C；C 阶段优先使用输入/证据底稿提供的披露值与核销额（`disclosed_source='input'`）。
+- 报告附录：工作区运行会把已确认证据来源（文件/定位/摘录/置信度）写入 Excel「证据来源」sheet、Word 附录与 Markdown 证据来源附录。
 - 规则兜底：无 AI 时表格片段走 `smart_ingest` 规则抽取；文字/PDF 片段仅支持简单字段式文本，复杂文档需配置 AI。
 
 ## 1. 可选 AI 识表契约（`core/smart_ingest.py`）

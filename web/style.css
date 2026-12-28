@@ -414,3 +414,10 @@ table td.warn{color:var(--text); font-weight:700}
 #btCaseTable{font-size:11.5px}
 @media (max-width:1020px){.workspace-grid{grid-template-columns:1fr}}
 @media (max-width:680px){.top-actions{width:100%; justify-content:flex-start}.nav-tabs{order:3; width:100%; overflow:auto}.nav-tab{flex:1; white-space:nowrap}}
+
+
+/* ---------- Workspace edit / progress ---------- */
+.ws-progress{display:flex; align-items:center; gap:8px; margin-top:10px; font-size:12px; color:var(--muted); background:#fafafa; border:1px solid var(--line); border-radius:8px; padding:7px 10px}
+.record-grid{display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px}
+.record-grid .field input{min-width:0}
+@media (max-width:680px){.record-grid{grid-template-columns:1fr 1fr}}

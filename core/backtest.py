@@ -43,6 +43,155 @@ def _round(v, n=4):
     return round(float(v), n)
 
 
+SHRINK_K = 2.0
+HUBER_DELTA = 1.345
+
+
+def _shrunk_predictions(rows: pd.DataFrame, hist: pd.DataFrame) -> dict[tuple[str, str], float]:
+    """公司迁徙率向行业档位中位数收缩（权重 n/(n+2)）后的 M0。"""
+    _, ind_pairs, firm_pairs = pipeline._hist_pair_index(hist)
+    ind_cache: dict[int, list[float]] = {}
+
+    def get_ind(T):
+        if T not in ind_cache:
+            ind_cache[T] = pipeline._industry_roll_rates_from(ind_pairs, T)
+        return ind_cache[T]
+
+    out = {}
+    for _, row in rows.iterrows():
+        code = str(row.get('code'))
+        T = pipeline._year_int(row.get('year'))
+        if T is None:
+            continue
+        ar = float(row.get('ar_total') or 0)
+        if ar <= 0:
+            continue
+        ind = get_ind(T)
+        per_j = [[] for _ in range(5)]
+        for y, rates in firm_pairs.get(code, []):
+            if y >= T:
+                continue
+            for j, v in enumerate(rates):
+                if v is not None:
+                    per_j[j].append(v)
+        m = []
+        for j in range(5):
+            firm_v = pipeline.median(per_j[j]) if per_j[j] else None
+            if firm_v is None:
+                m.append(ind[j])
+            else:
+                cnt = len(per_j[j])
+                w = cnt / (cnt + SHRINK_K)
+                m.append(w * firm_v + (1.0 - w) * ind[j])
+        if pipeline._six_complete(row):
+            h = pipeline.compute_loss_rates(m, 1.0)
+            bals = [float(row[c]) for c in pipeline.AGE_COLS]
+            m0 = sum(b * x for b, x in zip(bals, h)) / ar
+        elif pd.notna(row.get('age_3py_merged')):
+            m3 = m[:3]
+            h = [m3[0] * m3[1] * m3[2], m3[1] * m3[2], m3[2], 1.0]
+            bals = [float(row['age_1y']), float(row['age_1_2y']), float(row['age_2_3y']), float(row['age_3py_merged'])]
+            m0 = sum(b * x for b, x in zip(bals, h)) / ar
+        else:
+            continue
+        out[(code, str(row['year']))] = m0
+    return out
+
+
+def _huber_forward_factor(labels: pd.DataFrame, macro: pd.DataFrame, T: int) -> dict:
+    """稳健回归（Huber IRLS, delta=1.345）估计的前瞻因子（实验对照，不设显著性门槛）。"""
+    zs, ys = [], []
+    for s in range(2021, T):
+        if s + 1 > T:
+            continue
+        Z = pipeline._macro_Z(macro, str(s))
+        if Z is None:
+            continue
+        wn = labels[labels['year'].astype(str) == str(s + 1)]['actual_writeoff'].sum()
+        ar = labels[labels['year'].astype(str) == str(s)]['ar_total'].sum()
+        if ar > 0:
+            zs.append(Z)
+            ys.append(float(wn) / float(ar))
+    past = []
+    for s in range(2021, T + 1):
+        sub = labels[labels['year'].astype(str) == str(s)]
+        if len(sub) and sub['ar_total'].sum() > 0:
+            past.append(sub['actual_writeoff'].sum() / sub['ar_total'].sum())
+    ybar = sum(past) / len(past) if past else 1.0
+    Z_T = pipeline._macro_Z(macro, str(T))
+    if len(ys) < 3 or Z_T is None:
+        return {'robust_beta': None, 'robust_factor': 1.0}
+    fit = pipeline.ols(ys, [[1.0, z] for z in zs], ['截距', 'Z'])
+    beta = [float(x) for x in fit['beta']]
+    for _ in range(30):
+        res = [ys[i] - (beta[0] + beta[1] * zs[i]) for i in range(len(ys))]
+        abs_res = [abs(x) for x in res]
+        scale = pipeline.median(abs_res)
+        if not scale or scale <= 1e-12:
+            break
+        scale = scale / 0.6745
+        ws = []
+        for r in abs_res:
+            if r <= HUBER_DELTA * scale:
+                ws.append(1.0)
+            else:
+                ws.append(HUBER_DELTA * scale / r)
+        S0 = sum(ws)
+        S1 = sum(w * z for w, z in zip(ws, zs))
+        S2 = sum(w * z * z for w, z in zip(ws, zs))
+        T0 = sum(w * y for w, y in zip(ws, ys))
+        T1 = sum(w * z * y for w, z, y in zip(ws, zs, ys))
+        det = S0 * S2 - S1 * S1
+        if abs(det) < 1e-18:
+            break
+        nb0 = (T0 * S2 - S1 * T1) / det
+        nb1 = (S0 * T1 - S1 * T0) / det
+        if abs(nb0 - beta[0]) < 1e-12 and abs(nb1 - beta[1]) < 1e-12:
+            beta = [nb0, nb1]
+            break
+        beta = [nb0, nb1]
+    yhat = beta[0] + beta[1] * Z_T
+    factor = min(2.0, max(0.5, yhat / ybar)) if ybar > 0 else 1.0
+    if not math.isfinite(factor):
+        factor = 1.0
+    return {'robust_beta': beta[1], 'robust_factor': float(factor)}
+
+
+def export_backtest(result: dict, out_dir: Path) -> dict:
+    """导出回测为 Excel 与 Markdown，返回文件路径。"""
+    out = Path(out_dir) / 'backtests'
+    out.mkdir(parents=True, exist_ok=True)
+    ts = result.get('timestamp') or 'latest'
+    summary = result.get('summary') or {}
+    by_year = pd.DataFrame(result.get('by_year') or [])
+    cases = pd.DataFrame(result.get('cases') or [])
+    summary_df = pd.DataFrame([{'指标': k, '值': v} for k, v in summary.items()])
+    method_df = pd.DataFrame({'口径说明': result.get('methodology') or []})
+    xlsx = out / f'ECL盲算回测_{ts}.xlsx'
+    with pd.ExcelWriter(xlsx, engine='openpyxl') as xw:
+        pd.DataFrame([result.get('config') or {}]).to_excel(xw, sheet_name='配置', index=False)
+        summary_df.to_excel(xw, sheet_name='摘要', index=False)
+        by_year.to_excel(xw, sheet_name='分年度', index=False)
+        cases.to_excel(xw, sheet_name='个股明细', index=False)
+        method_df.to_excel(xw, sheet_name='口径', index=False)
+    md = out / f'ECL盲算回测_{ts}.md'
+    lines = ['# ECL 盲算回测实验室结果', '',
+             f"生成时间：{result.get('generated_at', '')}　范围：{result.get('config', {}).get('start_year')}–{result.get('config', {}).get('end_year')}",
+             '', '## 摘要', '', '| 指标 | 值 |', '|---|---:|']
+    for k, v in summary.items():
+        lines.append(f'| {k} | {v} |')
+    lines += ['', '## 分年度', '', '| 年份 | 样本 | 匹配 | M0 MAE | M1 MAE | 历史均值 MAE | M0 vs 行业均值 | 收缩M0 MAE | 稳健M1 MAE | 相关系数 |', '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
+    for _, r in by_year.iterrows():
+        lines.append('| ' + ' | '.join(str(r.get(k, '—')) for k in [
+            'year', 'n', 'matched', 'mae_m0', 'mae_m1', 'mae_hist', 'mae_industry',
+            'mae_m0_shrunk', 'mae_robust_m1', 'corr_m0_disclosed']) + ' |')
+    lines += ['', '## 口径说明', '']
+    for m in result.get('methodology') or []:
+        lines.append('- ' + str(m))
+    md.write_text('\n'.join(lines), encoding='utf-8')
+    return {'xlsx': str(xlsx), 'markdown': str(md)}
+
+
 def run_backtest(base: Path = pipeline.BASE, start_year: int = DEFAULT_START,
                  end_year: int = DEFAULT_END) -> dict:
     base = Path(base)
@@ -57,6 +206,21 @@ def run_backtest(base: Path = pipeline.BASE, start_year: int = DEFAULT_START,
     # 只保留有账龄字段的行；agent_b_compute 会再校验口径
     b = pipeline.agent_b_compute(rows, hist, labels, macro)
     c = pipeline.agent_c_judge(b, answer, None)
+    shrunk_map = _shrunk_predictions(rows, hist)
+    robust_cache = {}
+    for r in c:
+        T = pipeline._year_int(r.get('year'))
+        if T not in robust_cache:
+            robust_cache[T] = _huber_forward_factor(labels, macro, T)
+        rf = robust_cache[T].get('robust_factor', 1.0)
+        r['m0_shrunk_rate'] = shrunk_map.get((str(r.get('code')), str(r.get('year'))))
+        r['diff_shrunk_vs_disclosed_pp'] = ((r['m0_shrunk_rate'] - r['disclosed_rate']) * 100
+                                            if r.get('disclosed_rate') is not None and r.get('m0_shrunk_rate') is not None else None)
+        r['robust_factor'] = rf
+        r['robust_beta'] = robust_cache[T].get('robust_beta')
+        r['robust_m1_rate'] = r['m0_rate'] * rf
+        r['diff_robust_m1_vs_disclosed_pp'] = ((r['robust_m1_rate'] - r['disclosed_rate']) * 100
+                                               if r.get('disclosed_rate') is not None else None)
 
     cases = []
     for r in c:
@@ -77,6 +241,12 @@ def run_backtest(base: Path = pipeline.BASE, start_year: int = DEFAULT_START,
             'beta': _round(r.get('beta'), 6), 't': _round(r.get('t'), 4), 'r2': _round(r.get('r2'), 4),
             'n_years': r.get('n_years'),
             'disclosed_source': r.get('disclosed_source'),
+            'm0_shrunk_rate': _round(r.get('m0_shrunk_rate'), 6),
+            'diff_shrunk_vs_disclosed_pp': _round(r.get('diff_shrunk_vs_disclosed_pp'), 4),
+            'robust_factor': _round(r.get('robust_factor'), 6),
+            'robust_beta': _round(r.get('robust_beta'), 6),
+            'robust_m1_rate': _round(r.get('robust_m1_rate'), 6),
+            'diff_robust_m1_vs_disclosed_pp': _round(r.get('diff_robust_m1_vs_disclosed_pp'), 4),
         })
 
     matched = [x for x in cases if x['disclosed_rate'] is not None]
@@ -90,6 +260,12 @@ def run_backtest(base: Path = pipeline.BASE, start_year: int = DEFAULT_START,
                        [x['disclosed_rate'] for x in matched if x['m1_rate'] is not None and x['disclosed_rate'] is not None])
     corr_hist = _pearson([x['hist_mean_rate'] for x in matched if x['hist_mean_rate'] is not None and x['disclosed_rate'] is not None],
                          [x['disclosed_rate'] for x in matched if x['hist_mean_rate'] is not None and x['disclosed_rate'] is not None])
+    sh_mae = _mean([abs(x['diff_shrunk_vs_disclosed_pp']) for x in matched if x['diff_shrunk_vs_disclosed_pp'] is not None])
+    rob_mae = _mean([abs(x['diff_robust_m1_vs_disclosed_pp']) for x in matched if x['diff_robust_m1_vs_disclosed_pp'] is not None])
+    corr_sh = _pearson([x['m0_shrunk_rate'] for x in matched if x['m0_shrunk_rate'] is not None],
+                       [x['disclosed_rate'] for x in matched if x['m0_shrunk_rate'] is not None])
+    corr_rob = _pearson([x['robust_m1_rate'] for x in matched if x['robust_m1_rate'] is not None],
+                        [x['disclosed_rate'] for x in matched if x['robust_m1_rate'] is not None])
 
     by_year = []
     for y in sorted({x['year'] for x in cases}):
@@ -101,6 +277,8 @@ def run_backtest(base: Path = pipeline.BASE, start_year: int = DEFAULT_START,
             'mae_m1': _round(_mean([abs(x['diff_m1_vs_disclosed_pp']) for x in ys_m if x['diff_m1_vs_disclosed_pp'] is not None]), 4),
             'mae_hist': _round(_mean([abs(x['diff_histmean_vs_disclosed_pp']) for x in ys_m if x['diff_histmean_vs_disclosed_pp'] is not None]), 4),
             'mae_industry': _round(_mean([abs(x['diff_m0_vs_industry_pp']) for x in ys_m if x['diff_m0_vs_industry_pp'] is not None]), 4),
+            'mae_m0_shrunk': _round(_mean([abs(x['diff_shrunk_vs_disclosed_pp']) for x in ys_m if x['diff_shrunk_vs_disclosed_pp'] is not None]), 4),
+            'mae_robust_m1': _round(_mean([abs(x['diff_robust_m1_vs_disclosed_pp']) for x in ys_m if x['diff_robust_m1_vs_disclosed_pp'] is not None]), 4),
             'corr_m0_disclosed': _round(_pearson(
                 [x['m0_rate'] for x in ys_m if x['m0_rate'] is not None],
                 [x['disclosed_rate'] for x in ys_m if x['m0_rate'] is not None]), 4),
@@ -129,6 +307,9 @@ def run_backtest(base: Path = pipeline.BASE, start_year: int = DEFAULT_START,
             'mae_improvement_vs_hist_pct': _round(improvement, 2),
             'corr_m0_disclosed': _round(corr_m0, 4), 'corr_m1_disclosed': _round(corr_m1, 4),
             'corr_hist_disclosed': _round(corr_hist, 4),
+            'mae_m0_shrunk_pp': _round(sh_mae, 4), 'corr_m0_shrunk_disclosed': _round(corr_sh, 4),
+            'mae_robust_m1_pp': _round(rob_mae, 4), 'corr_robust_m1_disclosed': _round(corr_rob, 4),
+            'shrink_k': SHRINK_K, 'huber_delta': HUBER_DELTA,
             'n_significant_years': len(sig), 'n_fallback_years': len(cases) - len(sig),
             'fallback_counts': fallback_counts,
         },
@@ -140,5 +321,7 @@ def run_backtest(base: Path = pipeline.BASE, start_year: int = DEFAULT_START,
             '前瞻因子已启用显著性门槛：年度样本<3、缺少当期宏观数据或斜率 |t| 未超过双侧 5% 临界值时回退 1.0（M1=M0）。',
             '行业均值列衡量 M0 与同年披露均值的差异，是基准不是预测模型；历史均值与 M0 的对比才是增量信息对照。',
             '这是当前产品口径的回测；历史研究文档里的 MAE −21.7% 来自未加显著性门槛的旧前瞻因子口径，不应混用。',
+            '替代模型一：公司迁徙率向行业档位中位数收缩，权重 w=n/(n+2)（n 为公司可用相邻年度对数）；M0_shrunk 再按原损失率公式计算。',
+            '替代模型二：前瞻因子用 Huber IRLS 稳健回归（delta=1.345）估计，实验性地应用到 M0 得稳健 M1；稳健因子不设显著性门槛，仅用于方法对比，不替代默认生产口径。',
         ],
     }

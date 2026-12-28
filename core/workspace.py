@@ -404,6 +404,41 @@ def normalize_candidate(raw: dict, doc_names: set[str]) -> dict:
     return rec
 
 
+def update_candidate(rec: dict, patch: dict, doc_names: set[str]) -> dict:
+    """用户在线编辑单条候选记录：保持标准化单位（千元/小数）重算校验，确认状态重置为未确认。"""
+    editable = ['code', 'name', 'year', 'ar_total', 'age_1y', 'age_1_2y', 'age_2_3y', 'age_3_4y',
+                'age_4_5y', 'age_5py', 'age_3py_merged', 'disclosed_comp_rate', 'actual_writeoff']
+    merged = {k: rec.get(k) for k in editable + ['unit', 'rate_unit', 'confidence', 'notes']}
+    for k in editable:
+        if k in patch:
+            v = patch[k]
+            if k in AMOUNT_FIELDS or k == 'disclosed_comp_rate':
+                if v is None or (isinstance(v, str) and not v.strip()):
+                    merged[k] = None
+                else:
+                    try:
+                        merged[k] = float(str(v).replace(',', '').strip())
+                    except Exception:
+                        merged[k] = None
+            elif k == 'year':
+                merged[k] = str(v or '').strip()
+            else:
+                merged[k] = str(v or '').strip()
+    merged.update({
+        'sources': rec.get('sources') or [],
+        'source_file': rec.get('source_file') or '',
+        'source_locator': rec.get('source_locator') or '',
+        'evidence_quote': rec.get('evidence_quote') or '',
+        '_already_normalized': True,
+    })
+    new = normalize_candidate(merged, doc_names)
+    new['id'] = rec.get('id')
+    new['notes'] = str(patch.get('notes', rec.get('notes') or ''))
+    new['edited'] = True
+    new['confirmed'] = False
+    return new
+
+
 def merge_candidates(raw_records: list[dict], doc_names: set[str]) -> list[dict]:
     """同一公司-年份的多条候选合并字段与来源；再统一做本地校验。"""
     merged: dict[tuple[str, str], dict] = {}
@@ -439,34 +474,77 @@ def merge_candidates(raw_records: list[dict], doc_names: set[str]) -> list[dict]
     return out
 
 
-def extract_workspace(docs: list[dict], doc_paths: dict[str, Path], settings: dict) -> dict:
-    """优先 AI 抽取；未配置或失败时回退规则抽取。返回记录、未解决项和元信息。"""
+def extract_workspace(docs: list[dict], doc_paths: dict[str, Path], settings: dict,
+                      progress=None) -> dict:
+    """优先 AI 抽取；未配置或失败时回退规则抽取。返回记录、未解决项和元信息。
+
+    progress(event_dict) 可选：用于 SSE 推送读取/调用模型/校验阶段进度。
+    """
+    def emit(stage: str, **data):
+        if progress is not None:
+            try:
+                progress({'stage': stage, **data})
+            except Exception:  # noqa: BLE001
+                pass
+
     ai_ready = all((settings.get(k) or '').strip() for k in ('ai_base_url', 'ai_api_key', 'ai_model'))
     ai_error = None
     mode = 'rules'
     raw_records = []
     unresolved = []
     summary = ''
+    emit('read_docs', total=len(docs), message=f'正在读取工作区 {len(docs)} 个文档…')
     if ai_ready:
         try:
-            payload_docs = [doc_for_prompt(d, doc_paths[d['display_name']])
-                            for d in docs if d['display_name'] in doc_paths]
+            payload_docs = []
+            for i, d in enumerate(docs, 1):
+                if d['display_name'] not in doc_paths:
+                    continue
+                emit('read_doc', current=i, total=len(docs),
+                     message=f'读取文档 {i}/{len(docs)}：{d["display_name"]}')
+                payload_docs.append(doc_for_prompt(d, doc_paths[d['display_name']]))
+            model = settings.get('ai_model') or ''
+            emit('ai_request', message=f'AI（{model}）正在阅读 {len(payload_docs)} 个文档并抽取证据…')
             obj = _chat(settings, payload_docs)
+            emit('ai_parse', message='AI 已返回候选结果，开始本地校验与合并…')
             raw_records = obj.get('records') if isinstance(obj.get('records'), list) else []
             unresolved = obj.get('unresolved') if isinstance(obj.get('unresolved'), list) else []
             summary = str(obj.get('summary') or '')
             mode = 'ai'
         except Exception as e:  # noqa: BLE001
             ai_error = str(e)
+            emit('ai_error', message=f'AI 抽取失败，将回退规则抽取：{ai_error}')
     if mode != 'ai':
+        emit('rules', message='正在使用规则读取表格片段…')
         res = heuristic_extract(docs, doc_paths)
         raw_records = res['records']
         unresolved = res['unresolved']
         summary = res['summary']
+    emit('validate', message=f'正在合并 {len(raw_records)} 条原始记录并校验账龄勾稽…')
     doc_names = {d['display_name'] for d in docs}
     records = merge_candidates(raw_records, doc_names)
+    ready = sum(1 for r in records if r.get('status') == 'ready')
+    emit('done', message=f'完成：{len(records)} 条候选记录（通过校验 {ready} 条）',
+         total_records=len(records), ready_records=ready)
     return {'mode': mode, 'ai_error': ai_error, 'records': records,
             'unresolved': unresolved, 'summary': summary}
+
+
+def evidence_appendix(records: list[dict]) -> list[dict]:
+    """给报告附录用的已确认证据记录（含来源列表）。"""
+    out = []
+    for rec in records:
+        if not rec.get('confirmed'):
+            continue
+        out.append({
+            'code': rec.get('code'), 'name': rec.get('name'), 'year': rec.get('year'),
+            'disclosed_comp_rate': rec.get('disclosed_comp_rate'),
+            'actual_writeoff': rec.get('actual_writeoff'),
+            'confidence': rec.get('confidence'),
+            'sources': rec.get('sources') or [],
+            'notes': rec.get('notes') or '',
+        })
+    return out
 
 
 def records_to_df(records: list[dict]) -> pd.DataFrame:
@@ -501,3 +579,20 @@ def ledger_summary(docs: list[dict], records: list[dict], unresolved: list[dict]
         'unresolved_count': len(unresolved),
         'can_run': any(r.get('confirmed') and r.get('status') == 'ready' for r in records),
     }
+
+
+def evidence_appendix(records: list[dict]) -> list[dict]:
+    """给报告附录用的已确认证据记录（含来源列表）。"""
+    out = []
+    for rec in records:
+        if not rec.get('confirmed'):
+            continue
+        out.append({
+            'code': rec.get('code'), 'name': rec.get('name'), 'year': rec.get('year'),
+            'disclosed_comp_rate': rec.get('disclosed_comp_rate'),
+            'actual_writeoff': rec.get('actual_writeoff'),
+            'confidence': rec.get('confidence'),
+            'sources': rec.get('sources') or [],
+            'notes': rec.get('notes') or '',
+        })
+    return out

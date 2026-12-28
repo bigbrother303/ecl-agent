@@ -62,6 +62,7 @@
             <button class="btn primary" id="btnWsExtract" disabled>AI 抽取候选底稿</button>
             <button class="btn ghost" id="btnWsClear">清空工作区</button>
           </div>
+          <div class="ws-progress" id="wsProgress" hidden><span class="spinner"></span><span id="wsProgressText"></span></div>
           <div class="ai-note" id="wsNote">AI 权限范围：读取当前工作区上传的全部文档、跨文件归并公司-年份、起草候选记录；不访问工作区之外的本地文件，不执行代码或命令。候选记录必须由你确认后才参与 A/B/C 计量；数值换算与勾稽校验由本地代码完成。</div>
         </div>
         <div class="card ws-ai-card">
@@ -283,6 +284,7 @@
           <span class="card-sub" id="btStatus"></span>
         </div>
         <div id="btSummaryCards" class="results-summary bt-summary"></div>
+        <div id="btDownloads" class="downloads" hidden></div>
         <div id="btNote" class="ai-note" hidden></div>
         <div class="card-head" style="margin-top:18px"><h3>分年度表现</h3><span class="card-sub">MAE 单位：百分点（pp）</span></div>
         <div class="table-wrap"><table id="btYearTable"></table></div>
@@ -302,6 +304,37 @@
   </div>
   <div class="drawer-body" id="drawerBody"></div>
 </aside>
+
+<!-- 证据记录编辑弹窗 -->
+<div class="modal-mask" id="recordModal" hidden>
+  <div class="modal wide">
+    <div class="modal-head"><h3>编辑候选记录</h3><button class="modal-close" data-close="recordModal">×</button></div>
+    <div class="modal-body">
+      <p class="modal-desc">金额字段单位：千元；计提率用小数（0.1512 = 15.12%）。保存后本地会重新校验，确认状态会重置，需要重新确认。</p>
+      <div class="record-grid">
+        <label class="field"><span>公司代码</span><input id="recCode" type="text"></label>
+        <label class="field"><span>公司名称</span><input id="recName" type="text"></label>
+        <label class="field"><span>年份/报告期</span><input id="recYear" type="text"></label>
+        <label class="field"><span>应收账款合计(千元)</span><input id="recArTotal" type="text"></label>
+        <label class="field"><span>1年以内(千元)</span><input id="recAge1" type="text"></label>
+        <label class="field"><span>1-2年(千元)</span><input id="recAge12" type="text"></label>
+        <label class="field"><span>2-3年(千元)</span><input id="recAge23" type="text"></label>
+        <label class="field"><span>3-4年(千元)</span><input id="recAge34" type="text"></label>
+        <label class="field"><span>4-5年(千元)</span><input id="recAge45" type="text"></label>
+        <label class="field"><span>5年以上(千元)</span><input id="recAge5py" type="text"></label>
+        <label class="field"><span>3年以上合并(千元)</span><input id="recAge3py" type="text"></label>
+        <label class="field"><span>计提率(小数)</span><input id="recRate" type="text"></label>
+        <label class="field"><span>实际核销(千元)</span><input id="recWriteoff" type="text"></label>
+      </div>
+      <div class="test-result" id="recEditMsg"></div>
+    </div>
+    <div class="modal-foot">
+      <div class="spacer"></div>
+      <button class="btn ghost" data-close="recordModal">取消</button>
+      <button class="btn primary" id="btnSaveRecord">保存并重新校验</button>
+    </div>
+  </div>
+</div>
 
 <!-- 设置弹窗 -->
 <div class="modal-mask" id="settingsModal" hidden>
