@@ -936,11 +936,12 @@ class Handler(BaseHTTPRequestHandler):
         with WORKSPACE_LOCK:
             state = load_workspace()
             doc_names = {d['display_name'] for d in state.get('docs', [])}
+            doc_texts = ecl_workspace.build_doc_texts(state.get('docs', []), _doc_paths(state))
             recs = state.get('records', [])
             found = None
             for i, rec in enumerate(recs):
                 if rec.get('id') == rec_id:
-                    found = ecl_workspace.update_candidate(rec, patch, doc_names)
+                    found = ecl_workspace.update_candidate(rec, patch, doc_names, doc_texts)
                     recs[i] = found
                     break
             if found is None:
@@ -1220,7 +1221,16 @@ def _open_folder(path: Path):
         pass
 
 
+def stop_local_llm_on_exit():
+    """应用退出前停止本地模型并恢复原 AI 配置，避免留下孤儿 llama-server。"""
+    try:
+        ecl_local_llm.stop_model(WORK_DIR, RES_DIR, settings_loader=load_settings, settings_saver=save_settings)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _delayed_exit():
+    stop_local_llm_on_exit()
     time.sleep(0.35)
     os._exit(0)
 

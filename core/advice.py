@@ -213,17 +213,34 @@ def _clean_str(v, limit=600) -> str:
     return str(v if v is not None else '').strip()[:limit]
 
 
-def _normalize_ai_advice(obj: dict, model: str) -> dict:
+def _normalize_ai_advice(obj: dict, model: str, ctx: dict | None = None) -> dict:
     if isinstance(obj.get('advice'), dict):
         obj = obj['advice']
+    allowed_refs = set()
+    for ev in (ctx or {}).get('evidence') or []:
+        for src in ev.get('sources') or []:
+            if src.get('file') or src.get('locator'):
+                allowed_refs.add(f"{src.get('file') or ''} / {src.get('locator') or ''}")
     findings = []
+    dropped_refs = 0
     raw_f = obj.get('findings')
     if isinstance(raw_f, list):
         for f in raw_f[:MAX_FINDINGS]:
             if not isinstance(f, dict):
                 continue
             refs = f.get('evidence_refs')
-            refs = [str(x)[:200] for x in refs[:5]] if isinstance(refs, list) else []
+            raw_refs = [str(x)[:200] for x in refs[:5]] if isinstance(refs, list) else []
+            if allowed_refs:
+                kept = []
+                for r in raw_refs:
+                    if r in allowed_refs or any(r in a or a in r for a in allowed_refs):
+                        kept.append(r)
+                    else:
+                        dropped_refs += 1
+                refs = kept
+            else:
+                dropped_refs += len(raw_refs)
+                refs = []
             sev = str(f.get('severity') or 'medium').lower()
             if sev not in ('high', 'medium', 'low'):
                 sev = 'medium'
@@ -241,12 +258,15 @@ def _normalize_ai_advice(obj: dict, model: str) -> dict:
         if not isinstance(x, list):
             return []
         return [_clean_str(i, maxlen) for i in x[:limit] if i not in (None, '')]
+    limitations = str_list(obj.get('limitations'))
+    if dropped_refs:
+        limitations.append(f'AI 返回的 {dropped_refs} 条未见于已确认证据的来源引用已移除，请人工核对。')
     return {
         'summary': _clean_str(obj.get('summary'), 800) or 'AI 未返回摘要。',
         'findings': findings,
         'review_questions': str_list(obj.get('review_questions')),
         'suggested_actions': str_list(obj.get('suggested_actions')),
-        'limitations': str_list(obj.get('limitations')),
+        'limitations': limitations,
         'mode': 'ai',
         'model': model,
         'ai_error': None,
@@ -280,7 +300,7 @@ def _ai_advice(ctx: dict, settings: dict) -> dict:
     obj = si._extract_json(content)
     if not isinstance(obj, dict):
         raise si.AIError('AI 未能返回合法 JSON 复核意见')
-    return _normalize_ai_advice(obj, model)
+    return _normalize_ai_advice(obj, model, ctx)
 
 
 def advice_to_markdown(advice: dict, result: dict) -> str:

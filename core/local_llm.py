@@ -137,10 +137,15 @@ def _log_tail(work_dir: Path, lines: int = 12) -> str:
     return ''
 
 
+def _local_opener():
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _health_ok(port: int) -> bool:
+    opener = _local_opener()
     for path in ('/health', '/v1/models'):
         try:
-            with urllib.request.urlopen(f'http://127.0.0.1:{port}{path}', timeout=1.2) as r:
+            with opener.open(f'http://127.0.0.1:{port}{path}', timeout=1.2) as r:
                 if r.status == 200:
                     return True
         except Exception:  # noqa: BLE001
@@ -309,10 +314,10 @@ def status(work_dir: Path, res_dir: Path) -> dict:
     with _LOCK:
         proc = _STATE.get('proc')
         if proc is not None and proc.poll() is not None:
+            # 不在此处清 _STATE['proc']：交给 _monitor 统一恢复配置并清理状态文件，避免竞态丢失恢复
             rc = proc.poll()
             if not _STATE.get('running'):
                 _STATE['error'] = _STATE.get('error') or f'llama-server 已退出（退出码 {rc}）'
-            _STATE['proc'] = None
             _STATE['running'] = False
             _STATE['starting'] = False
         base = available(res_dir)

@@ -148,8 +148,8 @@ def test_agent_a_rejects_bad_rows_with_src_row_number(tmp_path):
     assert 5 in msgs and '账龄六档之和' in msgs[5]['error']
 
 
-def test_answer_key_not_used_before_agent_c(sample_template_copy, tmp_path):
-    """A/B 阶段不能读取 answer_key：把答案库临时剔除后 A/B 结果仍完全相同。"""
+def test_answer_key_not_used_before_agent_c(sample_template_copy, tmp_path, monkeypatch):
+    """A/B 阶段不能读取 answer_key：禁用 load_answer_key 后 A/B 仍可计算且结果不变。"""
     df = pipeline.load_input(sample_template_copy)
     rows, errors = pipeline.agent_a_validate(df)
     hist = pipeline.load_history(ROOT)
@@ -157,11 +157,13 @@ def test_answer_key_not_used_before_agent_c(sample_template_copy, tmp_path):
     macro = pipeline.load_macro(ROOT)
     b = pipeline.agent_b_compute(rows, hist, labels, macro)
     assert all('disclosed_rate' not in r for r in b)
-    # 篡改答案库不影响 B 结果
-    fake_ak = pd.DataFrame([{'code': '000157', 'year': '2024', 'disclosed_comp_rate': 0.9, 'actual_writeoff': 1.0}])
+    def boom(*a, **k):
+        raise AssertionError('A/B 阶段不应读取 answer_key')
+    monkeypatch.setattr(pipeline, 'load_answer_key', boom)
     b2 = pipeline.agent_b_compute(rows, hist, labels, macro)
     assert hash_results([{k: x.get(k) for k in ['code', 'year', 'm0_rate', 'm1_rate', 'forward_factor']} for x in b]) == \
         hash_results([{k: x.get(k) for k in ['code', 'year', 'm0_rate', 'm1_rate', 'forward_factor']} for x in b2])
+    fake_ak = pd.DataFrame([{'code': '000157', 'year': '2024', 'disclosed_comp_rate': 0.9, 'actual_writeoff': 1.0}])
     c = pipeline.agent_c_judge(b, fake_ak)
     # C 阶段匹配到 000157/2024 的假答案
     c0 = [x for x in c if x['code'] == '000157' and x['year'] == '2024'][0]

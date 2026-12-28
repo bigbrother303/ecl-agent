@@ -99,10 +99,14 @@ def test_ai_extract_validation_rejects_invented_source_and_merges(tmp_path, monk
 def test_backtest_metrics_and_no_lookahead_smoke():
     res = backtest.run_backtest(ROOT, 2022, 2025)
     s = res['summary']
-    assert s['n'] >= 80 and s['matched'] >= 80
-    assert s['mae_m0_pp'] is not None and s['mae_m0_pp'] > 0
-    assert s['mae_m1_pp'] == pytest.approx(s['mae_m0_pp'], abs=1e-9)
-    assert s['corr_m0_disclosed'] is not None
+    assert s['n'] == 124 and s['matched'] == 124
+    assert s['mae_m0_pp'] == pytest.approx(4.8203, abs=1e-4)
+    assert s['mae_m1_pp'] == pytest.approx(4.8203, abs=1e-4)
+    assert s['mae_industry_pp'] == pytest.approx(6.3270, abs=1e-3)
+    assert s['mae_hist_pp'] is None and s['mae_improvement_vs_hist_pct'] is None
+    assert s['corr_m0_disclosed'] == pytest.approx(0.8827, abs=1e-4)
+    assert s['mae_m0_shrunk_pp'] == pytest.approx(3.7754, abs=1e-3)
+    assert s['mae_robust_m1_pp'] == pytest.approx(4.8487, abs=1e-3)
     assert s['n_significant_years'] == 0 and s['n_fallback_years'] == s['n']
     assert len(res['by_year']) == 4
     assert all(c['year'].isdigit() for c in res['cases'])

@@ -247,14 +247,19 @@ def _chat(settings: dict, docs_payload: list[dict], images: list[dict] | None = 
     # 控制总长度：按文件顺序截断
     used = 0
     trimmed = []
+    omitted = []
     for d in docs_payload:
         s = json.dumps(d, ensure_ascii=False)
         if used + len(s) > MAX_TOTAL_CHARS and trimmed:
-            break
+            omitted.append(str(d.get('filename') or ''))
+            continue
         trimmed.append(d)
         used += len(s)
     user_msg = ('工作区文档如下（JSON，按文件给出）：\n' + json.dumps(trimmed, ensure_ascii=False)
                 + '\n\n请按要求输出 JSON。')
+    if omitted:
+        user_msg += ('\n\n注意：以下文档因总长度超过限制未发送，请仅依据已发送内容并在 unresolved 中标注：'
+                     + '、'.join(omitted))
     if images:
         labels = '\n'.join('- ' + str(im.get('label') or im.get('filename')) for im in images)
         user_msg += ('\n\n以下多模态图像属于上述文件（请用其中的文件名/页码作为 source_file 与 source_locator）：\n' + labels)
@@ -278,6 +283,8 @@ def _chat(settings: dict, docs_payload: list[dict], images: list[dict] | None = 
     obj = si._extract_json(content)
     if not isinstance(obj, dict):
         raise si.AIError('AI 未能返回合法 JSON 证据抽取结果')
+    if omitted:
+        obj['_omitted_files'] = omitted
     return obj
 
 
@@ -370,12 +377,22 @@ def heuristic_extract(docs: list[dict], doc_paths: dict[str, Path]) -> dict:
                     code_s, name_s = str(r.get('code') or ''), str(r.get('name') or '')
                     year_s = str(r.get('year') or '')
                     raw_quote = ''
-                    for row in raw_rows:
+                    try:
+                        src_idx = int(r.get('_src_row') or 0)
+                    except Exception:  # noqa: BLE001
+                        src_idx = 0
+                    if 0 < src_idx <= len(raw_rows):
+                        row = raw_rows[src_idx - 1]
                         joined = ' | '.join(x for x in row if x)
-                        if code_s and code_s in row and (not name_s or name_s in row):
-                            if not year_s or any(year_s[:4] in x for x in row if '年' in x or '-' in x):
-                                raw_quote = '表格行：' + joined
-                                break
+                        if joined:
+                            raw_quote = '表格行：' + joined
+                    if not raw_quote:
+                        for row in raw_rows:
+                            joined = ' | '.join(x for x in row if x)
+                            if code_s and code_s in row and (not name_s or name_s in row):
+                                if not year_s or any(year_s[:4] in str(x) for x in row):
+                                    raw_quote = '表格行：' + joined
+                                    break
                     rec.update({
                         'code': code_s, 'name': name_s,
                         'year': year_s,
@@ -465,11 +482,12 @@ def _quote_supported(quote: str, doc_text: str) -> bool:
     return False
 
 
-def normalize_candidate(raw: dict, doc_names: set[str], doc_texts: dict[str, str] | None = None) -> dict:
+def normalize_candidate(raw: dict, doc_names: set[str], doc_texts: dict[str, str | None] | None = None) -> dict:
     normalized = bool(raw.get('_already_normalized'))
-    unit = si._parse_unit(raw.get('unit')) or str(raw.get('unit') or '千元')
-    if unit not in si.UNIT_FACTOR:
-        unit = '千元'
+    raw_unit_text = str(raw.get('unit') or '').strip()
+    parsed_unit = si._parse_unit(raw_unit_text) if raw_unit_text else None
+    unit_ok = bool(parsed_unit in si.UNIT_FACTOR)
+    unit = parsed_unit if unit_ok else '千元'
     rate_mode = si._norm_rate_mode(raw.get('rate_unit'))
     rec = {
         'id': raw.get('id') or uuid.uuid4().hex[:10],
@@ -503,9 +521,19 @@ def normalize_candidate(raw: dict, doc_names: set[str], doc_texts: dict[str, str
         rv = raw.get('disclosed_comp_rate')
         rec['disclosed_comp_rate'] = si._rate_to_decimal(rv, rate_mode) if rv not in (None, '') else None
     # 校验
-    unit_missing = bool(raw.get('_unit_unknown') or raw.get('unit_missing')) or (not normalized and not str(raw.get('unit') or '').strip())
+    unit_missing = bool(raw.get('_unit_unknown') or raw.get('unit_missing')) or (not normalized and not unit_ok)
     if unit_missing:
-        issues.append('未标明金额单位，已按千元解析，请核对（可在编辑中按需调整数值/单位）')
+        if raw_unit_text and not unit_ok:
+            issues.append(f'金额单位“{raw_unit_text}”无法识别或非人民币单位，已按千元解析，请核对')
+        else:
+            issues.append('未标明金额单位，已按千元解析，请核对（可在编辑中按需调整数值/单位）')
+    if rec.get('disclosed_comp_rate') is not None:
+        try:
+            rv_check = float(rec['disclosed_comp_rate'])
+            if not (0.0 <= rv_check <= 1.0):
+                issues.append('公司披露计提率超出 0–100% 合理范围（应按小数 0–1 解析），请核对')
+        except Exception:  # noqa: BLE001
+            issues.append('公司披露计提率不是有效数字，请核对')
     if not rec['year'] or _year_int(rec['year']) is None:
         issues.append('年份缺失或无法解析')
     if rec['ar_total'] is None or rec['ar_total'] <= 0:
@@ -534,10 +562,15 @@ def normalize_candidate(raw: dict, doc_names: set[str], doc_texts: dict[str, str
         issues.append('账龄分档不完整（需六档或 1年以内/1-2/2-3/3年以上合并 四档）')
     if not rec['code']:
         issues.append('缺少公司代码/名称')
+    name_total = str(rec.get('name') or '').strip().lower()
+    if name_total in ('合计', '小计', '总计', 'total', 'sum', '总计：', '合计：'):
+        issues.append('合计/小计行不是公司记录，请删除或拆分公司行')
     sources = _sources_of(raw, doc_names)
     if not sources or all(s.get('missing') for s in sources):
         issues.append('缺少有效来源文件引用')
     else:
+        if any(s.get('missing') for s in sources):
+            issues.append('存在缺失或不在工作区的来源文件引用，请人工核对')
         if all(not str(s.get('quote') or '').strip() for s in sources):
             issues.append('缺少证据摘录，请人工核对来源')
         elif doc_texts:
@@ -572,7 +605,7 @@ def normalize_candidate(raw: dict, doc_names: set[str], doc_texts: dict[str, str
     return rec
 
 
-def update_candidate(rec: dict, patch: dict, doc_names: set[str]) -> dict:
+def update_candidate(rec: dict, patch: dict, doc_names: set[str], doc_texts: dict[str, str | None] | None = None) -> dict:
     """用户在线编辑单条候选记录：保持标准化单位（千元/小数）重算校验，确认状态重置为未确认。"""
     editable = ['code', 'name', 'year', 'ar_total', 'age_1y', 'age_1_2y', 'age_2_3y', 'age_3_4y',
                 'age_4_5y', 'age_5py', 'age_3py_merged', 'disclosed_comp_rate', 'actual_writeoff']
@@ -599,7 +632,7 @@ def update_candidate(rec: dict, patch: dict, doc_names: set[str]) -> dict:
         'evidence_quote': rec.get('evidence_quote') or '',
         '_already_normalized': True,
     })
-    new = normalize_candidate(merged, doc_names)
+    new = normalize_candidate(merged, doc_names, doc_texts)
     new['id'] = rec.get('id')
     new['notes'] = str(patch.get('notes', rec.get('notes') or ''))
     new['edited'] = True
@@ -612,6 +645,8 @@ def merge_candidates(raw_records: list[dict], doc_names: set[str], doc_texts: di
     merged: dict[tuple[str, str], dict] = {}
     order: list[tuple[str, str]] = []
     for raw in raw_records:
+        if not isinstance(raw, dict):
+            continue
         rec = normalize_candidate({**raw, '_already_normalized': raw.get('_already_normalized', False)}, doc_names, doc_texts)
         key = (rec['code'], rec['year'])
         if key in merged:
@@ -640,6 +675,32 @@ def merge_candidates(raw_records: list[dict], doc_names: set[str], doc_texts: di
         }, doc_names, doc_texts)
         recheck['id'] = cur['id']
         out.append(recheck)
+    return out
+
+
+def build_doc_texts(docs: list[dict], doc_paths: dict[str, Path]) -> dict[str, str | None]:
+    """供证据摘录校验用的文档文本；图片/扫描 PDF 无文本层返回 None（跳过文本比对）。"""
+    out: dict[str, str | None] = {}
+    for d in docs:
+        name = d['display_name']
+        if d.get('kind') == 'image' or (d.get('kind') == 'pdf' and d.get('scanned')):
+            out[name] = None
+            continue
+        pth = doc_paths.get(name)
+        if pth is None:
+            continue
+        try:
+            payload = doc_for_prompt(d, pth)
+            if payload.get('kind') == 'table':
+                parts = []
+                for sh in payload.get('sheets', []):
+                    for row in sh.get('rows', []):
+                        parts.append(' '.join(str(c) for c in row if str(c) != ''))
+                out[name] = '\n'.join(parts)
+            else:
+                out[name] = str(payload.get('text') or '')
+        except Exception:  # noqa: BLE001
+            out[name] = ''
     return out
 
 
@@ -710,6 +771,9 @@ def extract_workspace(docs: list[dict], doc_paths: dict[str, Path], settings: di
                             unresolved.append({'source_file': d['display_name'], 'reason': err})
                             break
                         added_any = True
+                    if int(d.get('pages') or 0) > MAX_PDF_VISION_PAGES:
+                        unresolved.append({'source_file': d['display_name'],
+                                           'reason': f'扫描 PDF 共 {d.get("pages")} 页，仅前 {MAX_PDF_VISION_PAGES} 页送入视觉模型'})
                     if added_any:
                         payload_docs.append(doc_for_prompt(d, pth))
                     continue
@@ -722,9 +786,15 @@ def extract_workspace(docs: list[dict], doc_paths: dict[str, Path], settings: di
             else:
                 obj = _chat(settings, payload_docs)
             emit('ai_parse', message='AI 已返回候选结果，开始本地校验与合并…')
-            raw_records = obj.get('records') if isinstance(obj.get('records'), list) else []
+            raw_list = obj.get('records') if isinstance(obj.get('records'), list) else []
+            raw_records = [x for x in raw_list if isinstance(x, dict)]
+            bad_n = len(raw_list) - len(raw_records)
             ai_unresolved = obj.get('unresolved') if isinstance(obj.get('unresolved'), list) else []
             unresolved = unresolved + [u for u in ai_unresolved if isinstance(u, dict)]
+            if bad_n:
+                unresolved.append({'source_file': 'AI输出', 'reason': f'AI 返回了 {bad_n} 条非对象记录，已忽略'})
+            for fname in obj.get('_omitted_files') or []:
+                unresolved.append({'source_file': str(fname), 'reason': '文档总长度超过模型输入上限，未发送给模型'})
             summary = str(obj.get('summary') or '')
             mode = 'ai'
         except Exception as e:  # noqa: BLE001
@@ -738,23 +808,7 @@ def extract_workspace(docs: list[dict], doc_paths: dict[str, Path], settings: di
         summary = res['summary']
     emit('validate', message=f'正在合并 {len(raw_records)} 条原始记录并校验账龄勾稽…')
     doc_names = {d['display_name'] for d in docs}
-    doc_texts = {}
-    for d in docs:
-        pth = doc_paths.get(d['display_name'])
-        if pth is None:
-            continue
-        try:
-            payload = doc_for_prompt(d, pth)
-            if payload.get('kind') == 'table':
-                parts = []
-                for sh in payload.get('sheets', []):
-                    for row in sh.get('rows', []):
-                        parts.append(' '.join(str(c) for c in row if str(c) != ''))
-                doc_texts[d['display_name']] = '\n'.join(parts)
-            else:
-                doc_texts[d['display_name']] = str(payload.get('text') or '')
-        except Exception:  # noqa: BLE001
-            pass
+    doc_texts = build_doc_texts(docs, doc_paths)
     records = merge_candidates(raw_records, doc_names, doc_texts)
     ready = sum(1 for r in records if r.get('status') == 'ready')
     emit('done', message=f'完成：{len(records)} 条候选记录（通过校验 {ready} 条）',

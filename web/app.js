@@ -1600,8 +1600,7 @@
     $('#btSummaryCards').innerHTML = `
       <div class="sum-tile"><b>${s.matched || 0}/${s.n || 0}</b><span>有效样本</span></div>
       <div class="sum-tile"><b>${fmtPp(s.mae_m0_pp)}</b><span>M0 平均绝对误差</span></div>
-      <div class="sum-tile"><b>${fmtPp(s.mae_hist_pp)}</b><span>历史均值基准 MAE</span></div>
-      <div class="sum-tile"><b>${fmtPp(s.mae_industry_pp)}</b><span>M0 vs 行业均值</span></div>
+      <div class="sum-tile"><b>${fmtPp(s.mae_industry_pp)}</b><span>行业均值基准 MAE</span></div>
       <div class="sum-tile"><b>${fmtPp(s.mae_m0_shrunk_pp)}</b><span>公司迁徙率收缩 M0 MAE</span></div>
       <div class="sum-tile"><b>${fmtPp(s.mae_robust_m1_pp)}</b><span>稳健回归 M1 MAE（实验）</span></div>
       <div class="sum-tile"><b>${fmtCorr(s.corr_m0_disclosed)}</b><span>M0−披露相关系数</span></div>
@@ -1613,8 +1612,8 @@
     $('#btDownloads').hidden = !dl.length;
     $('#btDownloads').innerHTML = dl.join('');
     $('#btNote').hidden = false;
-    $('#btNote').textContent = '说明：本页结果由当前仓库 core/backtest.py 按默认 2022–2025 样本计算（124 条匹配样本，M0 MAE 4.82pp，历史均值基准 11.94pp，行业均值基准 9.48pp）；前瞻因子 0/124 显著、全部回退 1.0，因此 M1=M0。未随仓库附脚本的旧研究数字不引用、不混用。';
-    let yh = '<tr><th>年份</th><th>样本</th><th>匹配披露</th><th>M0 MAE(pp)</th><th>M1 MAE(pp)</th><th>历史均值 MAE(pp)</th><th>M0 vs 行业均值(pp)</th><th>收缩M0 MAE(pp)</th><th>稳健M1 MAE(pp)</th><th>M0−披露相关系数</th></tr>';
+    $('#btNote').textContent = `说明：本页结果由当前仓库 core/backtest.py 按所选年份区间实时计算（本次 ${s.matched || 0}/${s.n || 0} 条匹配；M0 MAE ${s.mae_m0_pp == null ? '—' : Number(s.mae_m0_pp).toFixed(2)}pp；行业均值基准 MAE ${s.mae_industry_pp == null ? '—' : Number(s.mae_industry_pp).toFixed(2)}pp；前瞻显著 ${s.n_significant_years || 0} 条、回退 ${s.n_fallback_years || 0} 条）。历史核销率（流量）与披露综合计提率（存量）口径不同，不比较 MAE；未随仓库附脚本的旧研究数字不引用。`;
+    let yh = '<tr><th>年份</th><th>样本</th><th>匹配披露</th><th>M0 MAE(pp)</th><th>M1 MAE(pp)</th><th>历史流量差(不可比)</th><th>行业均值基准 MAE(pp)</th><th>收缩M0 MAE(pp)</th><th>稳健M1 MAE(pp)</th><th>M0−披露相关系数</th></tr>';
     (result.by_year || []).forEach((y) => {
       yh += `<tr><td>${esc(y.year)}</td><td>${y.n}</td><td>${y.matched}</td><td>${y.mae_m0 == null ? '—' : Number(y.mae_m0).toFixed(2)}</td><td>${y.mae_m1 == null ? '—' : Number(y.mae_m1).toFixed(2)}</td><td>${y.mae_hist == null ? '—' : Number(y.mae_hist).toFixed(2)}</td><td>${y.mae_industry == null ? '—' : Number(y.mae_industry).toFixed(2)}</td><td>${y.mae_m0_shrunk == null ? '—' : Number(y.mae_m0_shrunk).toFixed(2)}</td><td>${y.mae_robust_m1 == null ? '—' : Number(y.mae_robust_m1).toFixed(2)}</td><td>${y.corr_m0_disclosed == null ? '—' : Number(y.corr_m0_disclosed).toFixed(3)}</td></tr>`;
     });

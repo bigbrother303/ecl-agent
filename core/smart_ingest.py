@@ -53,9 +53,11 @@ _UNIT_PATTERNS = [
 
 
 def _parse_unit(text: Any) -> str | None:
-    """从“万元”“人民币元”“RMB thousands”等文本里解析出标准单位；识别不到返回 None。"""
+    """从“万元”“人民币元”“RMB thousands”等文本里解析出标准单位；外币/无法识别返回 None。"""
     s = str(text or '').strip().lower()
     if not s:
+        return None
+    if any(k in s for k in ('美元', 'usd', '港币', '港元', 'hkd', '欧元', 'eur', '日元', 'jpy', '英镑', 'gbp')):
         return None
     if 'thousand' in s:
         return '千元'
@@ -640,8 +642,26 @@ class _SameHostRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def _is_loopback_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(str(url)).hostname or '').lower()
+        return host in ('127.0.0.1', 'localhost', '::1')
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def make_opener(url: str, same_host_redirect: bool = False):
+    handlers = []
+    if _is_loopback_url(url):
+        # 本机接口/本地模型不应经过 HTTP_PROXY/HTTPS_PROXY
+        handlers.append(urllib.request.ProxyHandler({}))
+    if same_host_redirect:
+        handlers.append(_SameHostRedirectHandler())
+    return urllib.request.build_opener(*handlers)
+
+
 def _post_json(url: str, api_key: str, payload: dict, timeout: int = 60, with_json_format: bool = False):
-    opener = urllib.request.build_opener(_SameHostRedirectHandler())
+    opener = make_opener(url, same_host_redirect=True)
 
     def do_request(body: dict):
         req = urllib.request.Request(

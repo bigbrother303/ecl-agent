@@ -78,6 +78,8 @@ def _norm_year(v) -> str:
     """把 2024 / 2024.0 / 2024年 / 2024-12-31 / 2024H1 / 2026H1 等统一成字符串。"""
     if v is None or (isinstance(v, float) and pd.isna(v)):
         return ''
+    if hasattr(v, 'year') and hasattr(v, 'month') and not isinstance(v, (int, float, str)):
+        return str(v.year)
     s = str(v).strip()
     if not s or s.lower() == 'nan':
         return ''
@@ -89,7 +91,7 @@ def _norm_year(v) -> str:
     m = re.match(r'^(\d{4})(?:\s*年)?(?:\s*(?:年报|半年报|中报|年度|半年度|一季报|三季报))?$', s)
     if m:
         return m.group(1)
-    m = re.match(r'^(\d{4})\s*[年./\-]\s*\d{1,2}(?:\s*[月./\-]\s*\d{1,2}\s*日?)?$', s)
+    m = re.match(r'^(\d{4})\s*[年./\-]\s*\d{1,2}(?:\s*[月./\-]\s*\d{1,2}\s*日?)?(?:[ T].*)?$', s)
     if m:
         return m.group(1)
     return s
@@ -170,8 +172,6 @@ def load_macro(base: Path = BASE) -> pd.DataFrame:
 
 
 def _six_complete(row) -> bool:
-    if pd.notna(row.get('age_3py_merged')):
-        return False
     return all(pd.notna(row.get(c)) for c in AGE_COLS)
 
 
@@ -188,12 +188,33 @@ def agent_a_validate(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dict]]:
         missing.append('age_1y...age_5py / age_3py_merged')
     if missing:
         return pd.DataFrame(), [{'row': None, 'error': f'缺少必需列：{missing}'}]
+    seen_keys = set()
     for idx, row in df.iterrows():
+        row = row.copy()
         errs = []
         if pd.isna(row.get('ar_total')) or row['ar_total'] <= 0:
             errs.append('应收账款合计（ar_total）必须为正数')
         if _year_int(row.get('year')) is None:
             errs.append('年份（year）为空或无法解析，无法参与年度迁徙/前瞻（可在映射面板填写默认年份）')
+        six_all = all(pd.notna(row.get(c)) for c in AGE_COLS)
+        merged_v = row.get('age_3py_merged')
+        if six_all and pd.notna(merged_v):
+            try:
+                merged_f = float(merged_v)
+                detail_sum = float(row['age_3_4y']) + float(row['age_4_5y']) + float(row['age_5py'])
+                if abs(detail_sum - merged_f) <= 2.0:
+                    # 年报常同时列示“3年以上”小计与明细：一致时优先六档，清空合并档
+                    row['age_3py_merged'] = float('nan')
+                else:
+                    errs.append(f'六档账龄与 3年以上小计不一致（明细合计 {detail_sum:,.2f} vs 小计 {merged_f:,.2f} 千元），请核对')
+            except Exception:  # noqa: BLE001
+                errs.append('3年以上合并档不是有效数字，请核对')
+        key = (str(row.get('code') or row.get('name') or '').strip(), str(row.get('year') or '').strip())
+        if key[0] and key[1]:
+            if key in seen_keys:
+                errs.append(f'重复的公司-年份记录：{key[0]} / {key[1]}，请去重后再计量')
+            else:
+                seen_keys.add(key)
         if _six_complete(row):
             s = sum(row[c] for c in AGE_COLS)
             if abs(s - row['ar_total']) > 2.0:
@@ -331,9 +352,13 @@ def _forward_factor(labels: pd.DataFrame, macro: pd.DataFrame, T: int) -> dict:
         Z = _macro_Z(macro, str(s))
         if Z is None:
             continue
-        wn = labels[(labels['year'].astype(str) == str(s + 1))]['actual_writeoff'].sum()
-        ar = labels[(labels['year'].astype(str) == str(s))]['ar_total'].sum()
-        if ar > 0:
+        sub_cur = labels[labels['year'].astype(str) == str(s)]
+        sub_next = labels[labels['year'].astype(str) == str(s + 1)]
+        if not len(sub_cur) or not len(sub_next):
+            continue
+        wn = sub_next['actual_writeoff'].sum()
+        ar = sub_cur['ar_total'].sum()
+        if ar > 0 and pd.notna(wn):
             zs.append(Z)
             ys.append(float(wn) / float(ar))
     past = []

@@ -48,7 +48,8 @@ def _show_error(msg: str):
 
 def _port_free(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if os.name != 'nt':
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             s.bind(('127.0.0.1', port))
             return True
@@ -56,11 +57,24 @@ def _port_free(port: int) -> bool:
             return False
 
 
-def _is_our_app(port: int) -> bool:
+def _expected_work_dir() -> Path:
+    base = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else HERE.parent
+    return base.resolve()
+
+
+def _is_our_app(port: int, expected_work_dir: Path | None = None) -> bool:
     try:
-        with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/meta', timeout=1.5) as r:
-            data = r.read().decode('utf-8', 'replace')
-            return '"app": "ECL-Agent"' in data or '"app":"ECL-Agent"' in data
+        import json
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f'http://127.0.0.1:{port}/api/meta', timeout=1.5) as r:
+            data = json.loads(r.read().decode('utf-8', 'replace'))
+        if data.get('app') != 'ECL-Agent':
+            return False
+        if expected_work_dir is not None:
+            wd = data.get('work_dir')
+            if wd and Path(wd).resolve() != Path(expected_work_dir).resolve():
+                return False
+        return True
     except Exception:  # noqa: BLE001
         return False
 
@@ -82,7 +96,7 @@ def main():
         if _port_free(p):
             chosen = p
             break
-        if _is_our_app(p):
+        if _is_our_app(p, _expected_work_dir()):
             # 已有实例在运行：直接打开浏览器
             _log(f'instance already running on {p}, opening browser')
             if not no_browser:
@@ -124,6 +138,10 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        try:
+            server.stop_local_llm_on_exit()
+        except Exception:  # noqa: BLE001
+            pass
         try:
             srv.server_close()
         except Exception:  # noqa: BLE001

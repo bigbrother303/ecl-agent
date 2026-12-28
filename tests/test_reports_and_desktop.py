@@ -83,9 +83,10 @@ def test_desktop_port_and_instance_helpers(api_server):
         s.listen(1)
         busy = s.getsockname()[1]
         assert desktop._port_free(busy) is False
-    assert desktop._port_free(busy) in (True, False)
-    # 已运行的本应用端口可被识别
+    # 已运行的本应用端口可被识别；不同 work_dir 不应被误认
     assert desktop._is_our_app(api_server['port']) is True
+    assert desktop._is_our_app(api_server['port'], expected_work_dir=api_server['work']) is True
+    assert desktop._is_our_app(api_server['port'], expected_work_dir='/tmp/other-ecl-workdir') is False
     assert desktop._is_our_app(1) is False
 
 
@@ -131,3 +132,16 @@ def test_report_failure_is_written_to_log(tmp_path, monkeypatch):
     text = log.read_text(encoding='utf-8')
     assert 'Word 报告生成失败' in text and 'simulated disk full' in text
     assert 'PPT 报告生成失败' in text
+
+
+def test_version_consistency_across_sources():
+    """版本号在 server / installer / workflow / README 中保持一致，避免发版时半途漏改。"""
+    import re
+    version = __import__('app.server', fromlist=['APP_VERSION']).APP_VERSION
+    iss = (ROOT / 'installer' / 'ecl-agent.iss').read_text(encoding='utf-8')
+    m = re.search(r'#define\s+MyAppVersion\s+"([^"]+)"', iss)
+    assert m and m.group(1) == version
+    wf = (ROOT / '.github' / 'workflows' / 'build.yml').read_text(encoding='utf-8')
+    assert f'ECL-Agent-Setup-{version}.exe' in wf
+    readme = (ROOT / 'README.md').read_text(encoding='utf-8')
+    assert f'ECL-Agent-Setup-{version}.exe' in readme

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import urllib.parse
 from pathlib import Path
 
@@ -56,7 +57,7 @@ def test_upload_sample_run_sse_downloads_history(api_server, sample_template_cop
     assert len(fin['results']) == 4
     assert fin['meta']['warnings'] is not None
     # 结果数值与模板回归一致
-    assert abs(fin['results'][0]['m0_rate'] - 0.286873) < 1e-4 or 0 < fin['results'][0]['m0_rate'] < 1
+    assert fin['results'][0]['m0_rate'] == pytest.approx(0.286873, abs=1e-4)
     assert fin['results'][0]['name'] == '中联重科'
 
     # 下载（outputs 里是文件名）
@@ -189,7 +190,8 @@ def test_settings_key_never_echoed_and_clearable(api_server):
     assert secret not in json.dumps(res, ensure_ascii=False)
     cfg = api_server['config']
     assert cfg.exists() and secret in cfg.read_text(encoding='utf-8')
-    assert cfg.stat().st_mode & 0o777 == 0o600
+    if os.name == 'posix':
+        assert cfg.stat().st_mode & 0o777 == 0o600
     # GET 也绝不能回显明文 Key
     code, got = http_json(base + '/api/settings')
     assert got['settings']['ai_api_key_set'] is True

@@ -180,7 +180,7 @@ def export_backtest(result: dict, out_dir: Path) -> dict:
              '', '## 摘要', '', '| 指标 | 值 |', '|---|---:|']
     for k, v in summary.items():
         lines.append(f'| {k} | {v} |')
-    lines += ['', '## 分年度', '', '| 年份 | 样本 | 匹配 | M0 MAE | M1 MAE | 历史均值 MAE | M0 vs 行业均值 | 收缩M0 MAE | 稳健M1 MAE | 相关系数 |', '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
+    lines += ['', '## 分年度', '', '| 年份 | 样本 | 匹配 | M0 MAE | M1 MAE | 历史流量差(不可比) | 行业均值基准 MAE | 收缩M0 MAE | 稳健M1 MAE | 相关系数 |', '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
     for _, r in by_year.iterrows():
         lines.append('| ' + ' | '.join(str(r.get(k, '—')) for k in [
             'year', 'n', 'matched', 'mae_m0', 'mae_m1', 'mae_hist', 'mae_industry',
@@ -235,6 +235,9 @@ def run_backtest(base: Path = pipeline.BASE, start_year: int = DEFAULT_START,
             'diff_m1_vs_disclosed_pp': _round(r.get('diff_m1_vs_disclosed_pp'), 4),
             'diff_histmean_vs_disclosed_pp': _round(r.get('diff_histmean_vs_disclosed_pp'), 4),
             'diff_m0_vs_industry_pp': _round(r.get('diff_m0_vs_industry_pp'), 4),
+            'diff_industry_avg_vs_disclosed_pp': (
+                _round((r.get('industry_avg_rate') - r['disclosed_rate']) * 100, 4)
+                if r.get('industry_avg_rate') is not None and r.get('disclosed_rate') is not None else None),
             'forward_factor': _round(r.get('forward_factor'), 6),
             'forward_significant': bool(r.get('forward_significant', False)),
             'forward_fallback': r.get('forward_fallback'),
@@ -252,8 +255,10 @@ def run_backtest(base: Path = pipeline.BASE, start_year: int = DEFAULT_START,
     matched = [x for x in cases if x['disclosed_rate'] is not None]
     m0_mae = _mean([abs(x['diff_m0_vs_disclosed_pp']) for x in matched if x['diff_m0_vs_disclosed_pp'] is not None])
     m1_mae = _mean([abs(x['diff_m1_vs_disclosed_pp']) for x in matched if x['diff_m1_vs_disclosed_pp'] is not None])
-    hist_mae = _mean([abs(x['diff_histmean_vs_disclosed_pp']) for x in matched if x['diff_histmean_vs_disclosed_pp'] is not None])
-    ind_mae = _mean([abs(x['diff_m0_vs_industry_pp']) for x in matched if x['diff_m0_vs_industry_pp'] is not None])
+    # 历史核销率（流量）与披露综合计提率（存量）口径不同，不计算可比较的 MAE
+    hist_mae = None
+    ind_mae = _mean([abs(x['diff_industry_avg_vs_disclosed_pp']) for x in matched
+                     if x['diff_industry_avg_vs_disclosed_pp'] is not None])
     corr_m0 = _pearson([x['m0_rate'] for x in matched if x['m0_rate'] is not None and x['disclosed_rate'] is not None],
                        [x['disclosed_rate'] for x in matched if x['m0_rate'] is not None and x['disclosed_rate'] is not None])
     corr_m1 = _pearson([x['m1_rate'] for x in matched if x['m1_rate'] is not None and x['disclosed_rate'] is not None],
@@ -275,8 +280,9 @@ def run_backtest(base: Path = pipeline.BASE, start_year: int = DEFAULT_START,
             'year': y, 'n': len(ys), 'matched': len(ys_m),
             'mae_m0': _round(_mean([abs(x['diff_m0_vs_disclosed_pp']) for x in ys_m if x['diff_m0_vs_disclosed_pp'] is not None]), 4),
             'mae_m1': _round(_mean([abs(x['diff_m1_vs_disclosed_pp']) for x in ys_m if x['diff_m1_vs_disclosed_pp'] is not None]), 4),
-            'mae_hist': _round(_mean([abs(x['diff_histmean_vs_disclosed_pp']) for x in ys_m if x['diff_histmean_vs_disclosed_pp'] is not None]), 4),
-            'mae_industry': _round(_mean([abs(x['diff_m0_vs_industry_pp']) for x in ys_m if x['diff_m0_vs_industry_pp'] is not None]), 4),
+            'mae_hist': None,
+            'mae_industry': _round(_mean([abs(x['diff_industry_avg_vs_disclosed_pp']) for x in ys_m
+                                          if x['diff_industry_avg_vs_disclosed_pp'] is not None]), 4),
             'mae_m0_shrunk': _round(_mean([abs(x['diff_shrunk_vs_disclosed_pp']) for x in ys_m if x['diff_shrunk_vs_disclosed_pp'] is not None]), 4),
             'mae_robust_m1': _round(_mean([abs(x['diff_robust_m1_vs_disclosed_pp']) for x in ys_m if x['diff_robust_m1_vs_disclosed_pp'] is not None]), 4),
             'corr_m0_disclosed': _round(_pearson(
@@ -290,7 +296,7 @@ def run_backtest(base: Path = pipeline.BASE, start_year: int = DEFAULT_START,
         if not x['forward_significant']:
             key = x.get('forward_fallback') or 'unknown'
             fallback_counts[key] = fallback_counts.get(key, 0) + 1
-    improvement = ((hist_mae - m0_mae) / hist_mae * 100.0) if (hist_mae and hist_mae > 0 and m0_mae is not None) else None
+    improvement = None
 
     return {
         'timestamp': datetime.now().strftime('%Y%m%d_%H%M%S'),
@@ -319,7 +325,8 @@ def run_backtest(base: Path = pipeline.BASE, start_year: int = DEFAULT_START,
             '样本来自 data/历史账龄库.csv 的 35 家公司数字年份行（2022–2025），滚动使用 <=T 的历史数据计算迁徙率与前瞻因子。',
             '对照值来自 data/判分参考_公司披露值.csv（公开年报自披露综合计提率）；MAE 单位为百分点(pp)。',
             '前瞻因子已启用显著性门槛：年度样本<3、缺少当期宏观数据或斜率 |t| 未超过双侧 5% 临界值时回退 1.0（M1=M0）。',
-            '行业均值列衡量 M0 与同年披露均值的差异，是基准不是预测模型；历史均值与 M0 的对比才是增量信息对照。',
+            '行业均值基准 MAE = |同年行业披露均值 - 公司披露率|，作为“用行业均值预测”的朴素基线；M0 vs 行业均值列为 |M0 - 行业均值|，含义不同。',
+            '历史均值/历史核销率为当年实际核销/应收（流量口径），与公司披露综合计提率（存量口径）不可直接相减，故不输出历史均值基准 MAE 或“优于历史基准”结论，仅保留原始参考字段。',
             '这是当前代码口径的可复现实测结果；未随仓库附脚本的旧研究数字不引用、不混用。',
             '替代模型一：公司迁徙率向行业档位中位数收缩，权重 w=n/(n+2)（n 为公司可用相邻年度对数）；M0_shrunk 再按原损失率公式计算。',
             '替代模型二：前瞻因子用 Huber IRLS 稳健回归（delta=1.345）估计，实验性地应用到 M0 得稳健 M1；稳健因子不设显著性门槛，仅用于方法对比，不替代默认生产口径。',

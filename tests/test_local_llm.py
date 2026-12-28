@@ -64,6 +64,7 @@ def test_model_import_target_and_list(tmp_path, monkeypatch):
     assert ll.available(res)['available'] is False
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='假 llama-server 以 POSIX 可执行脚本测试')
 def test_fake_llama_start_status_stop_restores_settings(tmp_path, monkeypatch):
     ll.reset_state()
     _fake_bin(tmp_path, monkeypatch)
@@ -97,7 +98,8 @@ def test_fake_llama_start_status_stop_restores_settings(tmp_path, monkeypatch):
         assert settings['ai_api_key'] == 'real-key'
         meta = (wd / 'models' / 'local_llm.json').read_text(encoding='utf-8')
         assert 'real-key' not in meta
-        assert (wd / 'models' / 'local_llm.json').stat().st_mode & 0o777 == 0o600
+        if os.name == 'posix':
+            assert (wd / 'models' / 'local_llm.json').stat().st_mode & 0o777 == 0o600
         # 重复启动应被拒绝
         with pytest.raises(ValueError):
             ll.start_model(wd, res, 'tiny.gguf', settings_loader=loader, settings_saver=saver)
@@ -167,6 +169,7 @@ time.sleep(60)
 '''
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='假 llama-server 以 POSIX 可执行脚本测试')
 def test_start_timeout_kills_process_and_restores_settings(tmp_path, monkeypatch):
     ll.reset_state()
     slow = tmp_path / 'slow_llama_server.py'
@@ -212,6 +215,7 @@ def test_start_timeout_kills_process_and_restores_settings(tmp_path, monkeypatch
         ll.reset_state()
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='假 llama-server 以 POSIX 可执行脚本测试')
 def test_recover_stale_kills_orphan_process(tmp_path, monkeypatch):
     import subprocess, sys
     ll.reset_state()

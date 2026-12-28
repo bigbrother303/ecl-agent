@@ -57,7 +57,10 @@ def test_ai_advice_via_mock_client_and_prompt_safety(sample_result, monkeypatch,
 
     monkeypatch.setattr(advice.si, '_post_json', fake_post)
     settings = {'ai_base_url': 'https://api.example.com/v1', 'ai_api_key': 'secret-advice-key', 'ai_model': 'mock-advice'}
-    ad = advice.generate_advice(sample_result, settings, out_dir=tmp_path)
+    res_with_ev = dict(sample_result)
+    res_with_ev['meta'] = {'evidence': [{'code': '000157', 'name': '中联重科', 'year': '2024',
+                                        'sources': [{'file': '输入模板.xlsx', 'locator': '第2行'}]}]}
+    ad = advice.generate_advice(res_with_ev, settings, out_dir=tmp_path)
     assert ad['mode'] == 'ai' and ad['model'] == 'mock-advice'
     assert ad['findings'][0]['title'] == '差异需复核'
     assert ad['findings'][0]['evidence_refs'] == ['输入模板.xlsx / 第2行']
