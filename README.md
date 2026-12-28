@@ -135,7 +135,7 @@ ecl-agent/
 │  ├─ ecl_core_std.py   纯 Python 计算内核（OLS、损失率、中位数）
 │  └─ report_gen.py     Excel/Word/PPT/Markdown/复核工单
 ├─ web/                 index.html / style.css / app.js（无前端框架、无外部 CDN）
-├─ data/                35 家历史账龄库、核销标签、宏观时序、判分参考（公开年报披露值）、输入模板、workspace_samples 示例工作区；答案册_v1.4.1.xlsx 为研究归档（不打包进应用）
+├─ data/                35 家样本清单、历史账龄库、核销标签、宏观时序、判分参考（公开年报披露值）、输入模板、workspace_samples 示例工作区；答案册_v1.4.1.xlsx 为研究归档（不打包进应用）
 ├─ docs/                方法契约、汇报稿、测试记录、优化建议、截图
 ├─ llama/               构建时拉取的 llama.cpp Windows 预编译包（gitignore；CI 构建时自动拉取并打包）
 ├─ licenses/            第三方许可（llama.cpp MIT 等）
@@ -154,7 +154,7 @@ ecl-agent/
 pytest -q
 ```
 
-覆盖：数值金标准回归（模板 4 行 + 历史 163 个数字年份行；M0 等字段 legacy 校验与老版本一致，前瞻因子按显著性修复后更新金标准，见 `tests/golden.json`）、前瞻因子显著性门槛、2000 行缓存性能、2026H1 半年报年份、非标准中文表头/英文表头/合并档/元与万元/计提率 auto·decimal·percent/CSV 编码、手动映射、证据工作区（文档解析、规则/AI 抽取、SSE 抽取进度流、来源文件名/证据摘录弱校验、单位缺失与六档/合并档冲突校验、合并去重、AI 复核意见层（AI mock/规则兜底/文件输出/API）、候选记录在线编辑/删除/重新校验、确认后计量、`prefer_input` 优先使用证据披露值、`ECL_ANSWER_KEY` 外部文件）、报告证据来源附录（Excel/Word/Markdown）、回测实验室（当前口径 + 公司迁徙率收缩 + Huber 稳健回归对照 + Excel/Markdown 导出与下载）、AI mock 请求与重试/回退/跨 origin 重定向保护、API Key 不回显/不跨主机复用/重定向保护、Host/Origin 校验、跨站 GET/iframe 拦截、文件上传与路径穿越、内置 llama.cpp 本地模型（假服务真实子进程启动/配置恢复/崩溃恢复/模型导入安全）、SSE 流水线事件顺序、下载与历史、报告与工单、桌面端口辅助。本地 `pytest` 当前 **89 passed**；方法契约见 [docs/Agent提示词与工作流契约.md](docs/Agent提示词与工作流契约.md)，详见 [docs/测试与验证记录.md](docs/测试与验证记录.md)。
+覆盖：数值金标准回归（模板 4 行 + 历史 163 个数字年份行；M0 等字段 legacy 校验与老版本一致，前瞻因子按显著性修复后更新金标准，见 `tests/golden.json`）、前瞻因子显著性门槛、2000 行缓存性能、2026H1 半年报年份、非标准中文表头/英文表头/合并档/元与万元/计提率 auto·decimal·percent/CSV 编码、手动映射、证据工作区（文档解析、规则/AI 抽取、SSE 抽取进度流、来源文件名/证据摘录弱校验、单位缺失与六档/合并档冲突校验、合并去重、AI 复核意见层（AI mock/规则兜底/文件输出/API）、候选记录在线编辑/删除/重新校验、确认后计量、`prefer_input` 优先使用证据披露值、`ECL_ANSWER_KEY` 外部文件）、报告证据来源附录（Excel/Word/Markdown）、回测实验室（当前口径 + 公司迁徙率收缩 + Huber 稳健回归对照 + Excel/Markdown 导出与下载）、AI mock 请求与重试/回退/跨 origin 重定向保护、API Key 不回显/不跨主机复用/重定向保护、Host/Origin 校验、跨站 GET/iframe 拦截、文件上传与路径穿越、内置 llama.cpp 本地模型（假服务真实子进程启动/配置恢复/崩溃恢复/模型导入安全）、SSE 流水线事件顺序、下载与历史、报告与工单、桌面端口辅助。本地 `pytest` 当前 **89 passed**；方法契约见 [docs/Agent提示词与工作流契约.md](docs/Agent提示词与工作流契约.md)，数据来源见 [docs/数据可用性清单.md](docs/数据可用性清单.md)，字段口径见 [docs/数据字典.md](docs/数据字典.md)，小组同步稿见 [docs/给小组同步_当前进展.md](docs/给小组同步_当前进展.md)，详见 [docs/测试与验证记录.md](docs/测试与验证记录.md)。
 
 **与老版本的行为差异**：
 1. 修复老版本遇到 `2026H1` 时 `int('2026H1')` 崩溃的问题；
