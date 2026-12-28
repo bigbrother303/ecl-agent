@@ -1,0 +1,1067 @@
+/* ECL Agent 前端逻辑：上传 → 智能识表/映射 → 三 Agent 画布实时运行 → 结果交付 */
+(() => {
+  'use strict';
+
+  const $ = (s, root = document) => root.querySelector(s);
+  const $$ = (s, root = document) => [...root.querySelectorAll(s)];
+
+  const FIELD_LABELS = {
+    code: '股票代码', name: '公司名称', year: '年份 / 报告期', ar_total: '应收账款合计',
+    age_1y: '1年以内', age_1_2y: '1-2年', age_2_3y: '2-3年', age_3_4y: '3-4年', age_4_5y: '4-5年',
+    age_5py: '5年以上', age_3py_merged: '3年以上合并', disclosed_comp_rate: '公司自披露综合计提率',
+    actual_writeoff: '实际核销额', prov_total: '坏账准备合计',
+  };
+  const PREVIEW_FIELDS = ['code', 'name', 'year', 'ar_total', 'age_1y', 'age_1_2y', 'age_2_3y', 'age_3_4y', 'age_4_5y', 'age_5py', 'age_3py_merged', 'disclosed_comp_rate', 'actual_writeoff'];
+  const FIELD_ORDER = ['code', 'name', 'year', 'ar_total', 'age_1y', 'age_1_2y', 'age_2_3y', 'age_3_4y', 'age_4_5y', 'age_5py', 'age_3py_merged', 'disclosed_comp_rate', 'actual_writeoff', 'prov_total'];
+  const REQUIRED = new Set(['ar_total']);
+  const EDGES = [
+    { id: 'input-a', from: 'input', to: 'a', label: '原始表格' },
+    { id: 'a-b', from: 'a', to: 'b', label: '标准化账龄数据' },
+    { id: 'b-c', from: 'b', to: 'c', label: '盲算结果（锁定）' },
+    { id: 'c-reports', from: 'c', to: 'reports', label: '判卷结果 + 工单' },
+  ];
+  const OUTPUT_META = {
+    excel: { label: 'Excel 对比底稿', ext: 'XLSX' },
+    docx: { label: 'Word 对比报告', ext: 'DOCX' },
+    pptx: { label: 'PPT 汇报', ext: 'PPTX' },
+    markdown: { label: 'Markdown 摘要', ext: 'MD' },
+  };
+
+  const S = {
+    meta: null, settings: { ai_base_url: '', ai_api_key: '', ai_model: '' },
+    ingest: null, mapping: null, activeNode: null, es: null, running: false,
+    nodeEvents: {}, results: null, edgeState: {}, ctx: null,
+  };
+
+  // ---------- 基础 ----------
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const pct = (v, d = 2) => (v === null || v === undefined || Number.isNaN(v)) ? '—' : (Number(v) * 100).toFixed(d) + '%';
+  const num = (v, d = 2) => (v === null || v === undefined || Number.isNaN(v)) ? '—' : Number(v).toLocaleString('zh-CN', { maximumFractionDigits: d });
+  const pp = (v) => (v === null || v === undefined || Number.isNaN(v)) ? '—' : (v >= 0 ? '+' : '') + Number(v).toFixed(2);
+
+  function toast(msg, type = '') {
+    const el = document.createElement('div');
+    el.className = 'toast ' + type;
+    el.textContent = msg;
+    $('#toastWrap').appendChild(el);
+    setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .3s'; setTimeout(() => el.remove(), 320); }, 3600);
+  }
+
+  async function api(path, opts = {}) {
+    const r = await fetch(path, opts);
+    let d;
+    try { d = await r.json(); } catch (e) { throw new Error('本地服务返回异常（HTTP ' + r.status + '）'); }
+    return d;
+  }
+
+  function busy(show, text = '正在处理…', sub = '') {
+    const m = $('#busyMask');
+    if (show) {
+      $('#busyText').textContent = text;
+      $('#busySub').textContent = sub;
+      m.hidden = false;
+    } else m.hidden = true;
+  }
+
+  function showView(name) {
+    ['upload', 'prepare', 'workbench'].forEach((v) => {
+      $('#view' + v[0].toUpperCase() + v.slice(1)).hidden = (v !== name);
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  // ---------- 初始化 ----------
+  async function init() {
+    bindEvents();
+    if (window.ResizeObserver) {
+      const ro = new ResizeObserver(() => {
+        if (!$('#viewWorkbench').hidden) requestAnimationFrame(layoutCanvas);
+      });
+      ro.observe($('#canvasNodes'));
+    }
+    try {
+      const [meta, settings] = await Promise.all([api('/api/meta'), api('/api/settings')]);
+      S.meta = meta;
+      if (settings.ok) S.settings = settings.settings;
+    } catch (e) {
+      toast('连接本地服务失败：' + e.message, 'err');
+    }
+    updateAiPill();
+  }
+
+  function hasAI() {
+    return !!(S.settings.ai_base_url && S.settings.ai_api_key && S.settings.ai_model);
+  }
+
+  function updateAiPill() {
+    const pill = $('#aiPill');
+    const on = hasAI();
+    pill.classList.toggle('on', on);
+    $('#aiPillText').textContent = on ? `AI 识表：${S.settings.ai_model}` : 'AI 识表：未配置（点此设置）';
+  }
+
+  function bindEvents() {
+    const drop = $('#dropzone'), input = $('#fileInput');
+    $('#btnPick').addEventListener('click', (e) => { e.stopPropagation(); input.click(); });
+    drop.addEventListener('click', (e) => { if (e.target.closest('button') || e.target.closest('input')) return; input.click(); });
+    input.addEventListener('change', () => { if (input.files[0]) { const f = input.files[0]; input.value = ''; handleFile(f); } });
+    ['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('hover'); }));
+    ['dragleave', 'drop'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove('hover'); }));
+    drop.addEventListener('drop', (e) => { const f = e.dataTransfer.files[0]; if (f) handleFile(f); });
+    $('#btnSample').addEventListener('click', loadSample);
+
+    $('#btnBackUpload').addEventListener('click', () => showView('upload'));
+    $('#btnBackPrepare').addEventListener('click', () => {
+      closeStream();
+      showView('prepare');
+    });
+    $('#btnRemap').addEventListener('click', remap);
+    $('#btnRun').addEventListener('click', startRun);
+
+    $('#btnSettings').addEventListener('click', openSettings);
+    $('#aiPill').addEventListener('click', openSettings);
+    $('#btnHistory').addEventListener('click', openHistory);
+    $('#btnExit').addEventListener('click', () => {
+      if (!confirm('确定退出 ECL Agent 吗？退出后本地服务将关闭（已生成的文件仍保存在输出文件夹）。')) return;
+      fetch('/api/shutdown', { method: 'POST' }).finally(() => {
+        document.body.innerHTML = '<div style="display:grid;place-items:center;height:100vh;color:#8ea2c4;font-family:sans-serif">ECL Agent 已退出，可关闭此页面。</div>';
+      });
+    });
+
+    // 设置弹窗
+    $$('[data-close]').forEach((b) => b.addEventListener('click', () => { $('#' + b.dataset.close).hidden = true; }));
+    $$('#settingsModal, #historyModal').forEach((m) => m.addEventListener('click', (e) => { if (e.target === m) m.hidden = true; }));
+    $$('.chip-btn[data-preset]').forEach((b) => b.addEventListener('click', () => applyPreset(b.dataset.preset)));
+    $('#btnTestAI').addEventListener('click', testAI);
+    $('#btnSaveSettings').addEventListener('click', saveSettings);
+
+    $('#btnOpenFolder').addEventListener('click', openFolder);
+    $('#btnOpenFolderTop').addEventListener('click', openFolder);
+    $('#btnAgain').addEventListener('click', () => { closeStream(); showView('upload'); });
+
+    $('#drawerClose').addEventListener('click', closeDrawer);
+    $$('.node').forEach((n) => n.addEventListener('click', () => openDrawer(n.dataset.node)));
+    window.addEventListener('resize', () => { if (!$('#viewWorkbench').hidden) layoutCanvas(); });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeDrawer(); $$('.modal-mask').forEach((m) => m.hidden = true); } });
+  }
+
+  // ---------- 上传 / 示例 ----------
+  async function handleFile(file) {
+    if (!/\.(xlsx|xlsm|xls|csv)$/i.test(file.name)) { toast('仅支持 .xlsx / .xlsm / .xls / .csv 文件', 'err'); return; }
+    const loading = $('#uploadLoading');
+    $('#uploadLoadingText').textContent = hasAI() ? `AI（${S.settings.ai_model}）正在读表…` : '正在识别表格…';
+    loading.hidden = false;
+    try {
+      const fd = new FormData();
+      fd.append('file', file, file.name);
+      const res = await api('/api/upload', { method: 'POST', body: fd });
+      if (!res.ok) throw new Error(res.error || '识表失败');
+      applyIngest(res);
+    } catch (e) {
+      toast(e.message || '识表失败', 'err');
+    } finally {
+      loading.hidden = true;
+    }
+  }
+
+  async function loadSample() {
+    busy(true, '载入示例数据…');
+    try {
+      const res = await api('/api/sample', { method: 'POST' });
+      if (!res.ok) throw new Error(res.error || '载入失败');
+      applyIngest(res);
+    } catch (e) {
+      toast(e.message, 'err');
+    } finally { busy(false); }
+  }
+
+  function applyIngest(res) {
+    S.ingest = res;
+    S.mapping = JSON.parse(JSON.stringify(res.mapping || {}));
+    S.mapping.columns = S.mapping.columns || {};
+    renderPrepare();
+    showView('prepare');
+  }
+
+  // ---------- 映射 / 预览 ----------
+  function currentSheetProfile() {
+    if (!S.ingest) return null;
+    return (S.ingest.profiles || []).find((p) => p.name === S.mapping.sheet) || (S.ingest.profiles || [])[0] || null;
+  }
+
+  function headersFor(sheet, row) {
+    const p = (S.ingest.profiles || []).find((x) => x.name === sheet);
+    if (p && row >= 1 && row <= (p.preview_rows || []).length) {
+      return p.preview_rows[row - 1].map((x) => x || '');
+    }
+    if (S.ingest.info && S.ingest.info.sheet === sheet && Number(S.ingest.info.header_row) === Number(row)) {
+      return S.ingest.info.header_labels || [];
+    }
+    return (p && p.preview_rows && p.preview_rows.length) ? (p.preview_rows[Math.min(p.header_row_guess, p.preview_rows.length) - 1] || []) : [];
+  }
+
+  function resolveColIndex(val, headers) {
+    if (val === null || val === undefined || val === '') return null;
+    if (typeof val === 'number' && Number.isInteger(val)) return val;
+    const s = String(val).trim();
+    if (/^\d+$/.test(s) && Number(s) < headers.length) return Number(s);
+    let idx = headers.findIndex((h) => String(h).trim() === s);
+    if (idx >= 0) return idx;
+    idx = headers.findIndex((h) => { const hs = String(h).trim(); return s.length >= 2 && hs && (s.includes(hs) || hs.includes(s)); });
+    if (idx >= 0) return idx;
+    if (/^[A-Za-z]{1,3}$/.test(s)) {
+      let n = 0; for (const ch of s.toUpperCase()) n = n * 26 + (ch.charCodeAt(0) - 64);
+      return n - 1 < headers.length ? n - 1 : null;
+    }
+    return null;
+  }
+
+  function columnSample(sheet, headerRow, colIdx) {
+    const p = (S.ingest.profiles || []).find((x) => x.name === sheet);
+    if (!p || colIdx === null || colIdx === undefined) return '';
+    const rows = p.preview_rows || [];
+    for (let i = Math.max(0, headerRow); i < rows.length; i++) {
+      const v = rows[i] && rows[i][colIdx];
+      if (v !== undefined && v !== null && String(v).trim() !== '') return String(v).trim();
+    }
+    return '';
+  }
+
+  function sampleText(sheet, headerRow, colIdx) {
+    if (colIdx === null || colIdx === undefined) return '—';
+    const smp = columnSample(sheet, headerRow, colIdx);
+    return smp || '—';
+  }
+
+  function renderPrepare() {
+    const d = S.ingest;
+    const info = d.info, diag = d.diagnosis;
+    $('#prepareFileName').textContent = d.file_name || '未命名文件';
+    $('#prepareMetaLine').textContent = `${info.sheet || '—'} · 表头第 ${info.header_row} 行 · 单位 ${info.unit} · 解析出 ${info.n_rows} 行`;
+    const badge = $('#prepareModeBadge');
+    badge.className = 'mode-badge ' + (d.mode || 'rules');
+    badge.textContent = d.mode === 'ai' ? 'AI 语义识表' : d.mode === 'manual' ? '手动映射' : '内置规则识表';
+
+    const aiNote = $('#aiNote');
+    let notes = [];
+    const conf = d.mapping && d.mapping.confidence;
+    if (d.ai_error) notes.push('AI 识表提示：' + d.ai_error + '。已自动回退到内置规则识别，可手动修改下方映射。');
+    else if (d.mode !== 'ai' && !hasAI()) notes.push('当前用内置规则识表（未配置 AI Key）。字段已自动对上，直接核对即可；配置 AI 后连没有表头的乱表也能读。');
+    if (notes.length) {
+      aiNote.textContent = notes.join(' ');
+      aiNote.classList.toggle('warn', !!d.ai_error);
+      aiNote.hidden = false;
+    } else aiNote.hidden = true;
+
+    const src = (d.mapping && d.mapping.source) || '';
+    let srcText = (d.mapping && d.mapping.notes) ? d.mapping.notes : (src === 'ai' ? '由 AI 语义识别，可手动修正' : src === 'manual' ? '已按手动映射解析' : '内置规则识别，可手动修正');
+    if (d.mode === 'ai' && conf !== null && conf !== undefined) srcText = `AI 语义识别 · 置信度 ${Math.round(conf * 100)}% · 可手动修正`;
+    $('#mappingSourceNote').textContent = srcText;
+
+    // 顶部控件
+    const selSheet = $('#selSheet');
+    selSheet.innerHTML = (d.profiles || []).map((p) => `<option value="${esc(p.name)}" title="${p.n_rows} 行 × ${p.n_cols} 列">${esc(p.name)}</option>`).join('');
+    selSheet.value = S.mapping.sheet || info.sheet || '';
+    $('#inpHeaderRow').value = S.mapping.header_row || info.header_row || 1;
+    $('#selUnit').value = S.mapping.unit || info.unit || '千元';
+    $('#inpDefaultYear').value = S.mapping.default_year || '';
+
+    renderMappingFields();
+    renderPrepareWarnings();
+
+    // 预览表
+    const fieldsInPreview = PREVIEW_FIELDS.filter((k) => (d.preview || []).some((r) => k in r) || (k === 'code' || k === 'name' || k === 'year' || k === 'ar_total'));
+    let th = '<tr>' + fieldsInPreview.map((k) => `<th>${esc(FIELD_LABELS[k] || k)}</th>`).join('') + '</tr>';
+    let tb = '';
+    (d.preview || []).forEach((r) => {
+      tb += '<tr>' + fieldsInPreview.map((k) => {
+        let v = r[k];
+        if (k === 'disclosed_comp_rate') v = v === null || v === undefined ? '—' : (Number(v) * 100).toFixed(2) + '%';
+        else if (typeof v === 'number') v = num(v, 2);
+        return `<td>${esc(v ?? '—')}</td>`;
+      }).join('') + '</tr>';
+    });
+    if (!tb) tb = `<tr><td colspan="${fieldsInPreview.length}" style="text-align:center;color:#5f7396">暂无数据行，请调整字段映射后重新解析</td></tr>`;
+    $('#previewTable').innerHTML = th + tb;
+    $('#previewSummary').textContent = `${info.n_rows} 行 · 已跳过 ${info.skipped_rows ?? 0} 行（标题/合计等）· 映射 ${Object.keys(S.mapping.columns || {}).length} 个字段`;
+
+    const banner = $('#readyBanner');
+    if (diag.ready) {
+      banner.className = 'ready-banner ok';
+      banner.innerHTML = `必需字段已齐全：应收账款合计 + 账龄分档${diag.has_six ? '（六档）' : '（四档合并）'}。可以开始计量；如需调整，改完映射后点「按当前映射重新解析」。`;
+    } else {
+      banner.className = 'ready-banner bad';
+      banner.innerHTML = '还不能开始计量，缺少：<b>' + esc((diag.missing || []).join('；')) + '</b>。请在下方字段映射中补齐，然后点击「按当前映射重新解析」。';
+    }
+    banner.hidden = false;
+
+    $('#btnRun').disabled = !diag.ready;
+    $('#actionInfo').textContent = diag.ready
+      ? `已识别 ${diag.row_count} 行有效数据，${diag.has_six ? '六档迁徙' : '四档简化'}口径。点击后真实运行 Agent A→B→C 并生成交付物（全本地计算）。`
+      : '请先补全必需字段映射并重新解析。';
+    $('#remapStatus').textContent = '';
+  }
+
+  function renderMappingFields() {
+    const wrap = $('#mappingFields');
+    const headers = headersFor(S.mapping.sheet, Number(S.mapping.header_row || 1));
+    const cols = S.mapping.columns || {};
+    wrap.innerHTML = FIELD_ORDER.map((k) => {
+      const idx = resolveColIndex(cols[k], headers);
+      let opts = '<option value="">— 未映射 —</option>';
+      headers.forEach((h, i) => {
+        const label = `第${i + 1}列：${h || '（空表头）'}`;
+        opts += `<option value="${i}" ${idx === i ? 'selected' : ''}>${esc(label)}</option>`;
+      });
+      const mapped = idx !== null && idx !== undefined;
+      const label = mapped ? `示例：${esc(sampleText(S.mapping.sheet, Number(S.mapping.header_row || 1), idx))}` : '未映射（不读取该列）';
+      return `<div class="mapping-row ${REQUIRED.has(k) ? 'required' : ''} ${mapped ? 'mapped' : ''}" data-field="${k}">
+        <span class="m-label" title="${esc(FIELD_LABELS[k] || k)}">${esc(FIELD_LABELS[k] || k)}</span>
+        <div class="m-control">
+          <select data-map-field="${k}" class="${mapped ? '' : 'unmapped'}">${opts}</select>
+          <span class="m-sample" data-sample-field="${k}">${label}</span>
+        </div>
+      </div>`;
+    }).join('');
+    $$('#mappingFields select').forEach((sel) => {
+      sel.addEventListener('change', () => {
+        const k = sel.dataset.mapField;
+        S.mapping.columns = S.mapping.columns || {};
+        let idx = null;
+        if (sel.value === '') delete S.mapping.columns[k];
+        else { idx = Number(sel.value); S.mapping.columns[k] = idx; }
+        const row = sel.closest('.mapping-row');
+        row.classList.toggle('mapped', sel.value !== '');
+        sel.classList.toggle('unmapped', sel.value === '');
+        const smpEl = row.querySelector(`.m-sample[data-sample-field="${k}"]`);
+        if (smpEl) smpEl.textContent = sel.value === '' ? '未映射（不读取该列）' : `示例：${sampleText(S.mapping.sheet, Number(S.mapping.header_row || 1), idx)}`;
+      });
+    });
+  }
+
+  function renderPrepareWarnings() {
+    const box = $('#prepareWarnings');
+    const diag = S.ingest.diagnosis || {};
+    const info = S.ingest.info || {};
+    const arr = [...(diag.warnings || []), ...(info.warnings || [])];
+    const uniq = [...new Set(arr)];
+    if (!uniq.length) { box.hidden = true; box.innerHTML = ''; return; }
+    box.hidden = false;
+    box.innerHTML = uniq.map((w) => `<div class="warn-item">${esc(w)}</div>`).join('');
+  }
+
+  function collectMapping() {
+    const columns = {};
+    $$('#mappingFields select').forEach((sel) => {
+      if (sel.value !== '') columns[sel.dataset.mapField] = Number(sel.value);
+    });
+    const dy = $('#inpDefaultYear').value.trim();
+    return {
+      sheet: $('#selSheet').value,
+      header_row: Number($('#inpHeaderRow').value) || 1,
+      unit: $('#selUnit').value,
+      default_year: dy || null,
+      columns,
+      skip_row_patterns: (S.mapping && S.mapping.skip_row_patterns) || ['合计', '小计', '总计'],
+    };
+  }
+
+  async function remap() {
+    if (!S.ingest) return;
+    const mapping = collectMapping();
+    busy(true, '按当前映射重新解析…');
+    try {
+      const res = await api('/api/remap', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ job_id: S.ingest.job_id, mapping }),
+      });
+      if (!res.ok) throw new Error(res.error || '解析失败');
+      S.ingest = res;
+      S.mapping = JSON.parse(JSON.stringify(res.mapping || mapping));
+      S.mapping.columns = S.mapping.columns || {};
+      renderPrepare();
+      toast(res.diagnosis.ready ? '映射已更新，可以开始计量' : '映射已更新，但仍有必需字段缺失', res.diagnosis.ready ? 'ok' : '');
+    } catch (e) {
+      toast(e.message, 'err');
+    } finally { busy(false); }
+  }
+
+  // ---------- 画布 / 运行 ----------
+  function initCanvasData() {
+    S.nodeEvents = {}; S.results = null; S.edgeState = {};
+    EDGES.forEach((e) => { S.edgeState[e.id] = { status: 'idle', label: e.label }; });
+    const info = S.ingest.info;
+    // 重置节点
+    $$('.node').forEach((n) => {
+      n.dataset.status = n.dataset.node === 'input' ? 'done' : 'idle';
+      n.classList.remove('active');
+      const st = $('.node-state', n);
+      st.dataset.state = n.dataset.node === 'input' ? 'done' : 'idle';
+    });
+    const body = (k) => $(`.node-body[data-body="${k}"]`);
+    body('input').innerHTML = '';
+    body('a').innerHTML = '<div class="node-idle">等待输入…</div>';
+    body('b').innerHTML = '<div class="node-idle">不读公司披露答案</div>';
+    body('c').innerHTML = '<div class="node-idle">盲算锁定后才读答案</div>';
+    body('reports').innerHTML = '<div class="node-idle">等待判卷结果…</div>';
+
+    // 输入节点内容
+    const modeLabel = S.ingest.mode === 'ai' ? 'AI 语义识表' : S.ingest.mode === 'manual' ? '手动映射' : '规则识表';
+    const fname = S.ingest.file_name || '文件';
+    body('input').innerHTML = `
+      <div class="node-line"><b title="${esc(fname)}">${esc(fname.length > 16 ? fname.slice(0, 15) + '…' : fname)}</b></div>
+      <div class="node-chips">
+        <span class="chip">${esc(info.sheet || 'Sheet')}</span>
+        <span class="chip">表头第 ${info.header_row} 行</span>
+        <span class="chip">${esc(info.unit)}</span>
+      </div>
+      <div class="node-line" style="color:#8ea2c4">解析出 <b>${info.n_rows}</b> 行 · ${esc(modeLabel)}</div>`;
+    $('#wbFileName').textContent = fname;
+    $('#wbFileSub').textContent = `${info.sheet || ''} · ${info.unit} · ${S.ingest.mapping && S.ingest.mapping.source === 'ai' ? 'AI 识表' : '映射结果'}`;
+    setWbStatus('准备运行', '');
+    $('#resultsCard').hidden = true;
+    S.activeNode = null;
+    closeDrawer();
+    buildCanvasSkeleton();
+    layoutCanvas();
+  }
+
+  function buildCanvasSkeleton() {
+    const svg = $('#edgeSvg');
+    svg.innerHTML = '';
+    const labels = $('#canvasLabels');
+    labels.innerHTML = '';
+    EDGES.forEach((e) => {
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      path.setAttribute('class', 'edge-path');
+      path.dataset.edge = e.id;
+      path.setAttribute('fill', 'none');
+      svg.appendChild(path);
+      const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+      circle.setAttribute('class', 'edge-pulse');
+      circle.dataset.edge = e.id;
+      circle.setAttribute('r', '3.6');
+      circle.setAttribute('fill', '#67e8f9');
+      circle.style.display = 'none';
+      svg.appendChild(circle);
+      const lab = document.createElement('div');
+      lab.className = 'edge-label';
+      lab.dataset.edge = e.id;
+      lab.textContent = e.label;
+      labels.appendChild(lab);
+    });
+    requestAnimationFrame(() => layoutCanvas());
+  }
+
+  function layoutCanvas() {
+    const wrap = $('#canvasWrap');
+    const nodesWrap = $('#canvasNodes');
+    if (!wrap || !nodesWrap) return;
+    const w = wrap.scrollWidth, h = wrap.scrollHeight;
+    const svg = $('#edgeSvg');
+    svg.style.width = w + 'px'; svg.style.height = h + 'px';
+    const labels = $('#canvasLabels');
+    labels.style.width = w + 'px'; labels.style.height = h + 'px';
+    const wrapRect = wrap.getBoundingClientRect();
+    const rectOf = (key) => {
+      const el = $(`.node[data-node="${key}"]`);
+      const r = el.getBoundingClientRect();
+      return {
+        left: r.left - wrapRect.left + wrap.scrollLeft, right: r.right - wrapRect.left + wrap.scrollLeft,
+        top: r.top - wrapRect.top + wrap.scrollTop, bottom: r.bottom - wrapRect.top + wrap.scrollTop,
+        cy: (r.top + r.bottom) / 2 - wrapRect.top + wrap.scrollTop,
+      };
+    };
+    S.ctx = {};
+    EDGES.forEach((e) => {
+      const a = rectOf(e.from), b = rectOf(e.to);
+      const x1 = a.right, y1 = a.cy, x2 = b.left, y2 = b.cy;
+      const dx = Math.max(26, (x2 - x1) * 0.5);
+      const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+      const path = $(`#edgeSvg path[data-edge="${e.id}"]`);
+      if (path) path.setAttribute('d', d);
+      const lab = $(`#canvasLabels .edge-label[data-edge="${e.id}"]`);
+      if (lab) {
+        lab.style.left = ((x1 + x2) / 2) + 'px';
+        lab.style.top = (Math.max(a.bottom, b.bottom) + 20) + 'px';
+      }
+      S.ctx[e.id] = { path, total: path ? path.getTotalLength() : 0 };
+    });
+    EDGES.forEach((e) => applyEdgeState(e.id));
+  }
+
+  function applyEdgeState(edgeId) {
+    const st = S.edgeState[edgeId] || { status: 'idle' };
+    const path = $(`#edgeSvg path[data-edge="${edgeId}"]`);
+    const lab = $(`#canvasLabels .edge-label[data-edge="${edgeId}"]`);
+    if (path) {
+      path.style.stroke = st.status === 'done' ? 'rgba(52,211,153,.55)' : st.status === 'active' ? 'rgba(34,211,238,.88)' : 'rgba(96,130,180,.42)';
+      path.style.strokeWidth = st.status === 'idle' ? '1.6' : '2.2';
+      path.style.strokeDasharray = st.status === 'idle' ? 'none' : '6 6';
+      path.style.animation = st.status === 'active' ? 'dashmove 0.9s linear infinite' : 'none';
+      path.style.filter = st.status === 'active' ? 'drop-shadow(0 0 5px rgba(34,211,238,.55))' : 'none';
+    }
+    if (lab) {
+      lab.classList.toggle('active', st.status === 'active');
+      lab.classList.toggle('done', st.status === 'done');
+      lab.textContent = st.label || (EDGES.find((e) => e.id === edgeId) || {}).label || '';
+    }
+    const circle = $(`#edgeSvg circle[data-edge="${edgeId}"]`);
+    if (circle) circle.style.display = st.status === 'active' ? '' : 'none';
+  }
+
+  function pulseLoop(t) {
+    if (S.ctx) {
+      EDGES.forEach((e, idx) => {
+        const st = S.edgeState[e.id];
+        const ctx = S.ctx[e.id];
+        const circle = $(`#edgeSvg circle[data-edge="${e.id}"]`);
+        if (!ctx || !circle) return;
+        if (st && st.status === 'active' && ctx.path && ctx.total) {
+          const p = ((t / 1100) + idx * 0.19) % 1;
+          const pt = ctx.path.getPointAtLength(ctx.total * p);
+          circle.setAttribute('cx', pt.x);
+          circle.setAttribute('cy', pt.y);
+        }
+      });
+    }
+    requestAnimationFrame(pulseLoop);
+  }
+
+  function setNodeStatus(stage, status) {
+    stage = String(stage || '').toLowerCase();
+    const node = $(`.node[data-node="${stage}"]`);
+    if (!node) return;
+    node.dataset.status = status;
+    const st = $('.node-state', node);
+    if (st) st.dataset.state = status;
+    const body = $(`.node-body[data-body="${stage}"]`);
+    if (body && status === 'running') {
+      if (!body.querySelector('.running-line')) body.innerHTML = '<div class="node-line running-line" style="display:flex;gap:8px;align-items:center"><span class="spinner"></span>运行中…</div>';
+    }
+  }
+
+  function setWbStatus(text, cls) {
+    const el = $('#wbStatus');
+    el.className = 'wb-status ' + (cls || '');
+    $('#wbStatusText').textContent = text;
+  }
+
+  function setEdge(edgeId, status, label) {
+    const st = S.edgeState[edgeId] || (S.edgeState[edgeId] = {});
+    st.status = status;
+    if (label) st.label = label;
+    applyEdgeState(edgeId);
+  }
+
+  function startRun() {
+    if (!S.ingest || !S.ingest.diagnosis.ready) { toast('请先补全字段映射', 'err'); return; }
+    closeStream();
+    S.running = true;
+    S.nodeEvents = {}; S.results = null;
+    showView('workbench');
+    initCanvasData();
+    setWbStatus('流水线运行中…', 'running');
+    const es = new EventSource('/api/run/stream?job=' + encodeURIComponent(S.ingest.job_id));
+    S.es = es;
+    const queue = [];
+    let draining = false;
+
+    const drain = async () => {
+      if (draining) return;
+      draining = true;
+      while (queue.length) {
+        const ev = queue.shift();
+        await applyEvent(ev);
+        await sleep(ev.stage === 'finished' || ev.stage === 'error' ? 0 : 360);
+      }
+      draining = false;
+    };
+
+    es.onmessage = (m) => {
+      let ev;
+      try { ev = JSON.parse(m.data); } catch (e) { return; }
+      queue.push(ev);
+      drain();
+    };
+    es.onerror = () => {
+      // 服务端正常结束时也会触发 error；若队列还有事件或已 finished 则忽略
+      if (!queue.length && !draining && S.running) {
+        // 可能是连接中断，读一下最终结果不现实；提示用户
+        const last = Object.values(S.nodeEvents).pop();
+        if (!S.results) {
+          setWbStatus('连接中断', 'error');
+          toast('与本地服务的连接中断，请重试', 'err');
+          S.running = false;
+        }
+      }
+      es.close();
+    };
+  }
+
+  function closeStream() {
+    if (S.es) { try { S.es.close(); } catch (e) {} S.es = null; }
+    S.running = false;
+  }
+
+  async function applyEvent(ev) {
+    const stage = String(ev.stage || '').toLowerCase();
+    if (stage === 'run') {
+      setWbStatus(ev.message || '流水线运行中…', 'running');
+      return;
+    }
+    if (stage === 'error') {
+      S.running = false;
+      closeStream();
+      setWbStatus('运行出错', 'error');
+      const node = String(ev.node || '').toLowerCase() || currentRunningNode();
+      if (node) setNodeStatus(node, 'error');
+      toast('运行出错：' + (ev.message || '未知错误'), 'err');
+      const card = $('#resultsCard');
+      card.hidden = false;
+      $('#errorBanner').hidden = false;
+      $('#errorBanner').textContent = '运行出错：' + (ev.message || '未知错误');
+      $('#resultsSub').textContent = '';
+      $('#resultSummary').innerHTML = '';
+      $('#resultTable').innerHTML = '';
+      $('#downloads').innerHTML = '';
+      $('#issuesBox').hidden = true;
+      return;
+    }
+    if (stage === 'finished') {
+      S.running = false;
+      closeStream();
+      S.results = ev.result;
+      S.nodeEvents.finished = ev.result;
+      renderResults(ev.result);
+      setWbStatus('计量完成', 'done');
+      renderReportsNode(ev.result.outputs || {});
+      requestAnimationFrame(layoutCanvas);
+      setEdge('c-reports', 'done', '交付物已生成');
+      if (S.activeNode) openDrawer(S.activeNode, true);
+      setTimeout(() => {
+        const card = $('#resultsCard');
+        if (card && !card.hidden) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 260);
+      return;
+    }
+    // A / B / C / reports
+    if (ev.status === 'running') {
+      S.nodeEvents[stage] = Object.assign(S.nodeEvents[stage] || {}, { running: true, message: ev.message });
+      setNodeStatus(stage, 'running');
+      setWbStatus(ev.message || '运行中…', 'running');
+      const inEdge = EDGES.find((e) => e.to === stage);
+      if (inEdge) setEdge(inEdge.id, 'active');
+      if (stage === 'reports') {
+        // 交付物节点没有单独入边 c-reports active
+      }
+      if (S.activeNode === stage) openDrawer(stage, true);
+      return;
+    }
+    if (ev.status === 'done') {
+      S.nodeEvents[stage] = Object.assign({}, S.nodeEvents[stage] || {}, ev, { running: false });
+      setNodeStatus(stage, 'done');
+      setWbStatus(ev.message || '完成', 'running');
+      renderNodeBody(stage, ev);
+      requestAnimationFrame(layoutCanvas);
+      const edgeInfo = {
+        a: ['input-a', 'a-b'],
+        b: ['a-b', 'b-c'],
+        c: ['b-c', 'c-reports'],
+        reports: ['c-reports', null],
+      }[stage] || [];
+      if (stage === 'a') {
+        setEdge('input-a', 'done', `原始表格 → ${ev.n_input} 行`);
+        setEdge('a-b', 'idle');
+        if (ev.n_valid > 0) setEdge('a-b', 'active');
+        if (ev.n_valid === 0) {
+          // 全部被拦截时后续不会产生结果，仍继续等 finished
+        }
+      } else if (stage === 'b') {
+        setEdge('a-b', 'done', `标准化账龄 × ${ev.results ? ev.results.length : 0}`);
+        setEdge('b-c', 'active');
+      } else if (stage === 'c') {
+        setEdge('b-c', 'done', `盲算 M0/M1 × ${ev.results ? ev.results.length : 0}`);
+        setEdge('c-reports', 'active');
+      } else if (stage === 'reports') {
+        const cnt = ev.outputs ? Object.values(ev.outputs).filter(Boolean).length : 0;
+        setEdge('c-reports', 'done', `交付物 × ${cnt}`);
+      }
+      if (S.activeNode === stage) openDrawer(stage, true);
+    }
+  }
+
+  function currentRunningNode() {
+    const order = ['reports', 'c', 'b', 'a'];
+    for (const k of order) {
+      const node = $(`.node[data-node="${k}"]`);
+      if (node && node.dataset.status === 'running') return k;
+    }
+    return null;
+  }
+
+  function renderNodeBody(stage, ev) {
+    const body = $(`.node-body[data-body="${stage}"]`);
+    if (!body) return;
+    if (stage === 'a') {
+      const nErr = (ev.errors || []).length;
+      body.innerHTML = `
+        <div class="node-line">校验通过 <b>${ev.n_valid}</b> / ${ev.n_input} 行</div>
+        <div class="node-chips">
+          <span class="chip ${ev.n_valid ? 'good' : 'bad'}">有效 ${ev.n_valid}</span>
+          <span class="chip ${nErr ? 'warn' : ''}">拦截 ${nErr}</span>
+        </div>
+        ${nErr ? `<div class="node-line" style="color:#fcd34d">如：${esc(String((ev.errors[0] || {}).error || '').slice(0, 34))}…</div>` : ''}`;
+      return;
+    }
+    if (stage === 'b') {
+      const rs = ev.results || [];
+      const avg = rs.length ? rs.reduce((s, r) => s + (r.m0_rate || 0), 0) / rs.length : null;
+      const ff = rs.length ? rs[0].forward_factor : null;
+      let rows = '';
+      rs.slice(0, 2).forEach((r) => {
+        rows += `<div class="node-mini-row"><span>${esc(String(r.name).slice(0, 6))} ${esc(r.year)}</span><b>${pct(r.m0_rate)}</b></div>`;
+      });
+      body.innerHTML = `
+        <div class="node-line">完成 <b>${rs.length}</b> 家公司-期盲算</div>
+        <div class="node-chips">
+          <span class="chip cyan">均 M0 ${pct(avg)}</span>
+          <span class="chip">前瞻因子 ${ff === null || ff === undefined ? '—' : Number(ff).toFixed(3)}</span>
+        </div>
+        ${rows || '<div class="node-idle">没有可盲算的有效行</div>'}`;
+      return;
+    }
+    if (stage === 'c') {
+      const rs = ev.results || [];
+      const matched = rs.filter((r) => r.disclosed_rate !== null && r.disclosed_rate !== undefined).length;
+      let rows = '';
+      rs.slice(0, 2).forEach((r) => {
+        const d = r.diff_m0_vs_disclosed_pp;
+        rows += `<div class="node-mini-row"><span>${esc(String(r.name).slice(0, 6))} ${esc(r.year)}</span><b>${d === null || d === undefined ? 'M0 ' + pct(r.m0_rate) : pp(d) + ' pp'}</b></div>`;
+      });
+      body.innerHTML = `
+        <div class="node-line">匹配披露值 <b>${matched}</b> / ${rs.length} 条</div>
+        <div class="node-chips">
+          <span class="chip ${matched ? 'good' : ''}">判卷 ${matched}</span>
+          <span class="chip">未收录 ${rs.length - matched}</span>
+        </div>
+        ${rows || '<div class="node-idle">无结果</div>'}`;
+      return;
+    }
+    if (stage === 'reports') {
+      renderReportsNode(ev.outputs || {});
+    }
+  }
+
+  function renderReportsNode(outputs) {
+    const body = $('.node-body[data-body="reports"]');
+    if (!body) return;
+    const keys = Object.keys(OUTPUT_META).filter((k) => outputs[k]);
+    const chips = keys.map((k) => `<span class="chip good">${OUTPUT_META[k].ext}</span>`).join('');
+    body.innerHTML = `
+      <div class="node-line">已生成 <b>${keys.length}</b> 份交付物</div>
+      <div class="node-chips">${chips || '<span class="chip warn">未生成</span>'}</div>
+      <div class="node-line" style="color:#8ea2c4">点击节点可下载 →</div>`;
+  }
+
+  // ---------- 结果渲染 ----------
+  function renderResults(result) {
+    const results = result.results || [];
+    const errors = result.errors || [];
+    const card = $('#resultsCard');
+    card.hidden = false;
+    $('#errorBanner').hidden = true;
+    $('#resultsSub').textContent = (result.timestamp ? `运行批次 ${result.timestamp} · ` : '') + `输入 ${result.n_input} 行，有效 ${result.n_valid} 行`;
+
+    const matched = results.filter((r) => r.disclosed_rate !== null && r.disclosed_rate !== undefined);
+    const avgM0 = results.length ? results.reduce((s, r) => s + (r.m0_rate || 0), 0) / results.length : null;
+    const avgAbsDiff = matched.length ? matched.reduce((s, r) => s + Math.abs(r.diff_m0_vs_disclosed_pp || 0), 0) / matched.length : null;
+    $('#resultSummary').innerHTML = `
+      <div class="sum-tile good"><b>${result.n_valid}</b><span>有效样本</span></div>
+      <div class="sum-tile ${errors.length ? 'warn' : ''}"><b>${errors.length}</b><span>校验拦截</span></div>
+      <div class="sum-tile"><b>${pct(avgM0)}</b><span>平均盲算 M0</span></div>
+      <div class="sum-tile"><b>${matched.length ? pp(avgAbsDiff) + ' pp' : '—'}</b><span>平均 |M0−披露|</span></div>`;
+
+    const cols = ['公司', '年份', '口径', '盲算 M0', 'M1 前瞻', '公司自披露', 'M0−披露 (pp)', '行业平均', '历史均值', '次年核销(千元)'];
+    let html = '<tr>' + cols.map((c) => `<th>${c}</th>`).join('') + '</tr>';
+    if (!results.length) {
+      html += `<tr><td colspan="${cols.length}" style="text-align:center;color:#5f7396">没有可计量的有效行，请检查输入数据或字段映射</td></tr>`;
+    }
+    results.forEach((r) => {
+      const d = r.diff_m0_vs_disclosed_pp;
+      const dCls = d === null || d === undefined ? '' : (Math.abs(d) > 3 ? 'warn' : '');
+      html += `<tr>
+        <td>${esc(r.name)}</td><td>${esc(r.year)}</td><td>${esc(r.mode)}</td>
+        <td>${pct(r.m0_rate)}</td><td>${pct(r.m1_rate)}</td><td>${pct(r.disclosed_rate)}</td>
+        <td class="${dCls}">${d === null || d === undefined ? '—' : pp(d)}</td>
+        <td>${pct(r.industry_avg_rate)}</td><td>${pct(r.hist_mean_rate)}</td>
+        <td>${r.actual_writeoff === null || r.actual_writeoff === undefined ? '—' : num(r.actual_writeoff, 2)}</td>
+      </tr>`;
+    });
+    $('#resultTable').innerHTML = html;
+
+    // 校验错误 / 提示
+    const issues = [];
+    if (errors.length) {
+      issues.push('<b>输入校验拦截：</b>');
+      errors.slice(0, 20).forEach((e) => {
+        issues.push(`· 第 ${esc(e.row ?? '?')} 行 ${esc(e.code || '')} ${esc(e.year || '')}：${esc(e.error || '')}`);
+      });
+      if (errors.length > 20) issues.push(`… 另有 ${errors.length - 20} 行未显示`);
+    }
+    if (results.length && matched.length < results.length) {
+      issues.push(`<b>提示：</b>${results.length - matched.length} 条样本没有公司披露值可对比，只输出盲算 M0/M1 与行业迁徙基准。`);
+    }
+    const fromInput = results.filter((r) => r.disclosed_source === 'input').length;
+    if (fromInput) issues.push(`<b>提示：</b>其中 ${fromInput} 条公司披露值来自你上传表格自带的计提率列（不在预置判分答案库中）。`);
+    const metaWarn = (result.meta && result.meta.warnings) || [];
+    metaWarn.forEach((w) => issues.push('· ' + esc(w)));
+    const box = $('#issuesBox');
+    if (issues.length) { box.hidden = false; box.innerHTML = issues.join('<br>'); } else { box.hidden = true; box.innerHTML = ''; }
+
+    // 下载
+    const dl = [];
+    Object.keys(OUTPUT_META).forEach((k) => {
+      if (result.outputs && result.outputs[k]) {
+        dl.push(`<a class="dl-btn" href="/api/download?name=${encodeURIComponent(result.outputs[k])}"><span class="ext">${OUTPUT_META[k].ext}</span>${OUTPUT_META[k].label}</a>`);
+      }
+    });
+    $('#downloads').innerHTML = dl.join('') || '<span style="color:#8ea2c4;font-size:12px">没有生成文件（请查看运行日志 logs/server.log）</span>';
+    $('#btnOpenFolder').style.display = '';
+  }
+
+  // ---------- 画布节点详情抽屉 ----------
+  function openDrawer(nodeKey, keepScroll = false) {
+    S.activeNode = nodeKey;
+    $$('.node').forEach((n) => n.classList.toggle('active', n.dataset.node === nodeKey));
+    const drawer = $('#drawer');
+    drawer.classList.add('open');
+    drawer.setAttribute('aria-hidden', 'false');
+    const body = $('#drawerBody');
+    const prevScroll = keepScroll ? body.scrollTop : 0;
+    const ev = S.nodeEvents[nodeKey];
+    const titles = {
+      input: ['数据输入', '智能识表 · 标准化结果'],
+      a: ['Agent A · 读入校验', '结构校验 · 六档勾稽 · 字段映射'],
+      b: ['Agent B · 盲算计量', '迁徙率法 M0 + OLS 前瞻因子 M1'],
+      c: ['Agent C · 判卷复算', '对比公司自披露 / 历史均值 / 行业均值'],
+      reports: ['交付物', 'Excel · Word · PPT · Markdown · 复核工单'],
+    };
+    $('#drawerTitle').textContent = titles[nodeKey][0];
+    $('#drawerSub').textContent = titles[nodeKey][1];
+
+    if (nodeKey === 'input') {
+      body.innerHTML = drawerInput();
+    } else if (nodeKey === 'a') {
+      body.innerHTML = ev && ev.status === 'done' ? drawerA(ev) : waitingHtml(nodeKey);
+    } else if (nodeKey === 'b') {
+      body.innerHTML = ev && ev.status === 'done' ? drawerB(ev) : waitingHtml(nodeKey);
+    } else if (nodeKey === 'c') {
+      body.innerHTML = ev && ev.status === 'done' ? drawerC(ev) : waitingHtml(nodeKey);
+    } else if (nodeKey === 'reports') {
+      body.innerHTML = ev && ev.status === 'done' ? drawerReports(ev) : waitingHtml(nodeKey);
+    }
+    body.scrollTop = prevScroll;
+  }
+
+  function closeDrawer() {
+    S.activeNode = null;
+    $$('.node').forEach((n) => n.classList.remove('active'));
+    const drawer = $('#drawer');
+    drawer.classList.remove('open');
+    drawer.setAttribute('aria-hidden', 'true');
+  }
+
+  function waitingHtml(nodeKey) {
+    const node = $(`.node[data-node="${nodeKey}"]`);
+    const running = node && node.dataset.status === 'running';
+    return running
+      ? '<div style="display:flex;align-items:center;gap:10px;color:#a5f3fc"><span class="spinner"></span>该 Agent 正在运行，结果稍后自动更新…</div>'
+      : '<p>该节点尚未运行。点击「开始计量」后，这里会显示它的真实输入、输出与口径。</p>';
+  }
+
+  function drawerInput() {
+    const d = S.ingest, info = d.info, m = d.mapping || {};
+    const cols = Object.entries(m.columns || {}).map(([k, v]) => {
+      const c = (info.columns || {})[k];
+      const label = c && c.header ? c.header : (Array.isArray(info.header_labels) && typeof v === 'number' ? info.header_labels[v] : v);
+      return `<div class="drawer-kv"><div class="k">${esc(FIELD_LABELS[k] || k)}</div><div class="v">← 第 ${(c && c.index !== undefined ? c.index + 1 : (Number(v) + 1))} 列「${esc(label || '')}」</div></div>`;
+    }).join('');
+    return `
+      <h4>本次输入</h4>
+      <div class="drawer-kv"><div class="k">文件名</div><div class="v">${esc(d.file_name)}</div></div>
+      <div class="drawer-kv"><div class="k">工作表</div><div class="v">${esc(info.sheet)}</div></div>
+      <div class="drawer-kv"><div class="k">表头 / 单位</div><div class="v">第 ${info.header_row} 行 · ${esc(info.unit)}${m.default_year ? ' · 默认年份 ' + esc(m.default_year) : ''}</div></div>
+      <div class="drawer-kv"><div class="k">识表方式</div><div class="v">${d.mode === 'ai' ? 'AI 语义识表' : d.mode === 'manual' ? '手动字段映射' : '内置规则识表'}</div></div>
+      <div class="drawer-kv"><div class="k">解析行数</div><div class="v">${info.n_rows} 行有效（跳过 ${info.skipped_rows ?? 0} 行标题/合计/说明行）</div></div>
+      <h4>字段映射</h4>
+      ${cols || '<p>尚未映射任何字段</p>'}`;
+  }
+
+  function drawerA(ev) {
+    const errs = ev.errors || [];
+    let html = `<h4>输出摘要</h4>
+      <div class="drawer-kv"><div class="k">输入行数</div><div class="v">${ev.n_input} 行</div></div>
+      <div class="drawer-kv"><div class="k">校验通过</div><div class="v">${ev.n_valid} 行</div></div>
+      <div class="drawer-kv"><div class="k">拦截</div><div class="v">${errs.length} 行</div></div>
+      <div class="drawer-kv"><div class="k">标准化字段</div><div class="v">${(ev.columns || []).map((c) => `<span class="drawer-pill">${esc(c)}</span>`).join('')}</div></div>`;
+    if (errs.length) {
+      html += '<h4>校验拦截明细</h4><div class="table-wrap"><table><tr><th>行</th><th>标识</th><th>年份</th><th>原因</th></tr>';
+      errs.slice(0, 50).forEach((e) => {
+        html += `<tr><td>${esc(e.row ?? '?')}</td><td>${esc(e.code || '')} ${esc(e.name && e.name !== e.code ? e.name : '')}</td><td>${esc(e.year || '')}</td><td style="text-align:left;white-space:normal">${esc(e.error || '')}</td></tr>`;
+      });
+      html += '</table></div>';
+    }
+    html += `<h4>口径说明</h4><ul>
+      <li>六档账龄齐全时校验「六档之和 = 应收账款合计」，容差 ±2 千元（即 ±2 万元错误归零后的千元口径容差）。</li>
+      <li>仅有「3年以上合并」档时按四档简化口径校验前三档 + 合并档之和。</li>
+      <li>所有金额在识表阶段已换算为千元，计提率换算为小数；缺失年份按映射面板的默认年份补齐。</li></ul>`;
+    return html;
+  }
+
+  function drawerB(ev) {
+    const rs = ev.results || [];
+    let html = `<h4>盲算结果（不读公司披露值）</h4>`;
+    if (!rs.length) return html + '<p>没有可盲算的样本行（可能全部被 Agent A 拦截，或年份无法解析）。</p>';
+    html += `<div class="table-wrap"><table><tr><th>公司</th><th>年份</th><th>口径</th><th>M0</th><th>M1</th><th>前瞻因子</th><th>历史均值</th></tr>`;
+    rs.forEach((r) => {
+      html += `<tr><td>${esc(r.name)}</td><td>${esc(r.year)}</td><td>${esc(r.mode)}</td><td>${pct(r.m0_rate)}</td><td>${pct(r.m1_rate)}</td><td>${r.forward_factor == null ? '—' : Number(r.forward_factor).toFixed(3)}</td><td>${pct(r.hist_mean_rate)}</td></tr>`;
+    });
+    html += '</table></div>';
+    const first = rs[0];
+    if (first && first.m) {
+      html += `<h4>首条迁徙率 / 损失率明细（${esc(first.name)} ${esc(first.year)}）</h4>
+        <div class="drawer-kv"><div class="k">各档迁徙率 m</div><div class="v">${(first.m || []).map((x) => (x * 100).toFixed(2) + '%').join(' / ')}</div></div>
+        <div class="drawer-kv"><div class="k">历史损失率 h</div><div class="v">${(first.h || []).map((x) => (x * 100).toFixed(2) + '%').join(' / ')}</div></div>
+        <div class="drawer-kv"><div class="k">OLS 前瞻回归</div><div class="v">β = ${first.beta == null ? '—' : Number(first.beta).toFixed(4)} · t = ${first.t == null ? '—' : Number(first.t).toFixed(2)} · R² = ${first.r2 == null ? '—' : Number(first.r2).toFixed(3)} · 年度样本 ${first.n_years ?? '—'} 期</div></div>`;
+    }
+    html += `<h4>口径说明</h4><ul>
+      <li>M0 = 账龄迁徙率法：用历史账龄滚迁中位数得到各档历史损失率 h，再按当期各档余额加权。</li>
+      <li>M1 = M0 × OLS 前瞻因子；景气指数 Z = 挖掘机销量同比/100 + (PMI−50)/10，年度样本不足 3 个时因子回退 1.0。</li>
+      <li>本阶段完全不读取公司披露的坏账准备或计提率。</li></ul>`;
+    return html;
+  }
+
+  function drawerC(ev) {
+    const rs = ev.results || [];
+    let html = `<h4>判卷对比</h4>`;
+    if (!rs.length) return html + '<p>没有判卷结果（无有效盲算样本）。</p>';
+    html += `<div class="table-wrap"><table><tr><th>公司</th><th>年份</th><th>M0</th><th>M1</th><th>公司披露</th><th>M0−披露 pp</th><th>行业平均</th><th>次年核销</th></tr>`;
+    rs.forEach((r) => {
+      const d = r.diff_m0_vs_disclosed_pp;
+      html += `<tr><td>${esc(r.name)}</td><td>${esc(r.year)}</td><td>${pct(r.m0_rate)}</td><td>${pct(r.m1_rate)}</td><td>${pct(r.disclosed_rate)}${r.disclosed_source === 'input' ? ' <span class="drawer-pill">表内自带</span>' : ''}</td><td>${d == null ? '—' : pp(d)}</td><td>${pct(r.industry_avg_rate)}</td><td>${r.actual_writeoff == null ? '—' : num(r.actual_writeoff, 2)}</td></tr>`;
+    });
+    html += '</table></div>';
+    html += `<h4>口径说明</h4><ul>
+      <li>盲算结果锁定后，C 阶段才读取判分答案库中的公司自披露综合计提率与次年实际核销。</li>
+      <li>「行业平均」= 同年判分答案库全样本公司自披露综合计提率均值。</li>
+      <li>综合计提率是存量、全周期口径；次年实际核销是单年流量口径，两者不可直接相减判胜负。</li>
+      <li>差异绝对值 &gt; 3 个百分点会进入复核工单。</li></ul>`;
+    return html;
+  }
+
+  function drawerReports(ev) {
+    const outs = (S.results && S.results.outputs) || ev.outputs || {};
+    const keys = Object.keys(OUTPUT_META).filter((k) => outs[k]);
+    let html = `<h4>已生成交付物</h4>`;
+    if (!keys.length) html += '<p>本次没有生成文件。</p>';
+    keys.forEach((k) => {
+      html += `<div style="margin-bottom:10px"><a class="dl-btn" href="/api/download?name=${encodeURIComponent(outs[k])}"><span class="ext">${OUTPUT_META[k].ext}</span>${OUTPUT_META[k].label}</a><div style="font-size:11px;color:#5f7396;margin-top:4px">${esc(outs[k])}</div></div>`;
+    });
+    const dir = S.meta ? S.meta.work_dir : '';
+    html += `<h4>输出位置</h4><p>所有文件保存在本机输出目录：<br><code style="color:#a5f3fc">${esc(dir)}/outputs</code></p>
+      <button class="btn ghost small" onclick="fetch('/api/open-folder',{method:'POST'})">打开输出文件夹</button>`;
+    return html;
+  }
+
+  // ---------- 设置 ----------
+  async function openSettings() {
+    try {
+      const res = await api('/api/settings');
+      if (res.ok) S.settings = res.settings;
+    } catch (e) {}
+    $('#setBaseUrl').value = S.settings.ai_base_url || '';
+    $('#setApiKey').value = S.settings.ai_api_key || '';
+    $('#setModel').value = S.settings.ai_model || '';
+    $('#testResult').textContent = '';
+    $('#testResult').className = 'test-result';
+    $('#settingsModal').hidden = false;
+  }
+
+  function applyPreset(name) {
+    if (name === 'deepseek') {
+      $('#setBaseUrl').value = 'https://api.deepseek.com/v1';
+      $('#setModel').value = 'deepseek-chat';
+    } else if (name === 'openai') {
+      $('#setBaseUrl').value = 'https://api.openai.com/v1';
+      $('#setModel').value = 'gpt-4o-mini';
+    } else if (name === 'ollama') {
+      $('#setBaseUrl').value = 'http://127.0.0.1:11434/v1';
+      $('#setModel').value = 'qwen2.5:7b';
+      $('#setApiKey').value = $('#setApiKey').value || 'ollama';
+    }
+  }
+
+  async function testAI() {
+    const el = $('#testResult');
+    el.className = 'test-result pending';
+    el.textContent = '正在测试连接…';
+    try {
+      const body = { ai_base_url: $('#setBaseUrl').value.trim(), ai_api_key: $('#setApiKey').value.trim(), ai_model: $('#setModel').value.trim() };
+      const res = await api('/api/settings/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      el.className = 'test-result ' + (res.ok ? 'ok' : 'bad');
+      el.textContent = (res.ok ? '✓ ' : '✗ ') + (res.message || (res.ok ? '连接成功' : '连接失败'));
+    } catch (e) {
+      el.className = 'test-result bad';
+      el.textContent = '✗ ' + e.message;
+    }
+  }
+
+  async function saveSettings() {
+    try {
+      const body = { ai_base_url: $('#setBaseUrl').value.trim(), ai_api_key: $('#setApiKey').value.trim(), ai_model: $('#setModel').value.trim() };
+      const res = await api('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      if (!res.ok) throw new Error(res.error || '保存失败');
+      S.settings = res.settings;
+      updateAiPill();
+      $('#settingsModal').hidden = true;
+      toast('设置已保存', 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+  }
+
+  async function openHistory() {
+    const modal = $('#historyModal');
+    const body = $('#historyBody');
+    modal.hidden = false;
+    body.innerHTML = '<div class="empty-tip">加载中…</div>';
+    try {
+      const res = await api('/api/history');
+      const hist = res.history || [];
+      if (!hist.length) { body.innerHTML = '<div class="empty-tip">还没有运行记录。跑完一次计量后会出现在这里。</div>'; return; }
+      body.innerHTML = hist.map((h) => {
+        const links = Object.keys(OUTPUT_META).filter((k) => h.outputs && h.outputs[k]).map((k) =>
+          `<a class="dl-btn" style="padding:5px 10px;font-size:11.5px" href="/api/download?name=${encodeURIComponent(h.outputs[k])}"><span class="ext">${OUTPUT_META[k].ext}</span>${OUTPUT_META[k].label}</a>`).join('');
+        const ts = String(h.timestamp || '');
+        const pretty = ts.length >= 15 ? `${ts.slice(0, 4)}-${ts.slice(4, 6)}-${ts.slice(6, 8)} ${ts.slice(9, 11)}:${ts.slice(11, 13)}:${ts.slice(13, 15)}` : ts;
+        return `<div class="history-item">
+          <div class="history-top"><span class="history-file">${esc(h.file_name)}</span><span class="history-time">${esc(pretty)}</span></div>
+          <div class="history-meta"><span>有效样本 ${h.n_valid}/${h.n_input}</span><span>校验拦截 ${h.n_errors}</span><span>${h.mode === 'ai' ? 'AI 识表' : h.mode === 'manual' ? '手动映射' : '规则识表'}</span></div>
+          <div class="history-links">${links || '<span style="color:#5f7396;font-size:11.5px">无文件</span>'}</div>
+        </div>`;
+      }).join('');
+    } catch (e) { body.innerHTML = `<div class="empty-tip">加载失败：${esc(e.message)}</div>`; }
+  }
+
+  async function openFolder() {
+    try {
+      const res = await api('/api/open-folder', { method: 'POST' });
+      if (res.ok) toast('已打开输出文件夹'); else toast(res.error || '打开失败', 'err');
+    } catch (e) { toast('打开失败：' + e.message, 'err'); }
+  }
+
+  // 启动
+  requestAnimationFrame(pulseLoop);
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();

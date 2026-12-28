@@ -1,0 +1,622 @@
+#!/usr/bin/env python3
+"""ECL Agent 本地服务端（仅绑定 127.0.0.1）。
+
+功能：
+- 静态界面（web/）
+- 任意 Excel/CSV 上传 → AI/规则识表 → 字段映射可手动修正
+- 真实流水线执行 + SSE 实时进度（供前端画布展示每个 Agent 的状态与数据流）
+- 交付物下载、历史记录、AI 接口配置、打开输出目录、退出程序
+"""
+from __future__ import annotations
+
+import csv
+import json
+import math
+import mimetypes
+import os
+import platform
+import queue
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.parse
+import uuid
+from email.parser import BytesParser
+from email.policy import default as email_default
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+APP_VERSION = '2.0.0'
+IS_WIN = platform.system() == 'Windows'
+IS_MAC = platform.system() == 'Darwin'
+
+# ---------------------------------------------------------------------------
+# 路径：资源目录（只读）与工作目录（可写，绿色版就在 exe 旁边）
+# ---------------------------------------------------------------------------
+FROZEN = bool(getattr(sys, 'frozen', False))
+if FROZEN:
+    RES_DIR = Path(getattr(sys, '_MEIPASS', Path(sys.executable).resolve().parent))
+    WORK_DIR = Path(sys.executable).resolve().parent
+else:
+    RES_DIR = Path(__file__).resolve().parent.parent
+    WORK_DIR = RES_DIR
+
+# 保证工作目录可写，不可写时退化到用户目录
+def _pick_work_dir(preferred: Path) -> Path:
+    try:
+        (preferred / 'outputs').mkdir(parents=True, exist_ok=True)
+        probe = preferred / 'outputs' / '.write_test'
+        probe.write_text('ok', encoding='utf-8')
+        probe.unlink()
+        return preferred
+    except Exception:  # noqa: BLE001
+        alt = Path.home() / '.ecl-agent'
+        (alt / 'outputs').mkdir(parents=True, exist_ok=True)
+        return alt
+
+
+WORK_DIR = _pick_work_dir(WORK_DIR)
+CORE_DIR = RES_DIR / 'core'
+WEB_DIR = RES_DIR / 'web'
+DATA_DIR = RES_DIR / 'data'
+for _p in (RES_DIR,):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+from core import pipeline as ecl_pipeline  # noqa: E402
+from core import smart_ingest  # noqa: E402
+
+OUT_DIR = WORK_DIR / 'outputs'
+UPLOAD_DIR = OUT_DIR / 'uploads'
+HISTORY_FILE = OUT_DIR / 'history.json'
+CONFIG_FILE = WORK_DIR / 'ecl_agent_config.json'
+LOG_DIR = WORK_DIR / 'logs'
+for _d in (OUT_DIR, UPLOAD_DIR, LOG_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
+
+DEFAULT_SETTINGS = {
+    'ai_base_url': 'https://api.deepseek.com/v1',
+    'ai_api_key': '',
+    'ai_model': 'deepseek-chat',
+}
+
+JOBS: dict[str, dict] = {}
+JOBS_LOCK = threading.Lock()
+HISTORY_LOCK = threading.Lock()
+
+
+# ---------------------------------------------------------------------------
+# 工具函数
+# ---------------------------------------------------------------------------
+def sanitize(obj):
+    """递归转成可 JSON 序列化的纯 Python 对象（NaN/Inf → None）。"""
+    if obj is None or isinstance(obj, (str, bool, int)):
+        return obj
+    if isinstance(obj, float):
+        if math.isnan(obj) or math.isinf(obj):
+            return None
+        return obj
+    if isinstance(obj, dict):
+        return {str(k): sanitize(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set)):
+        return [sanitize(v) for v in obj]
+    if isinstance(obj, Path):
+        return str(obj)
+    # numpy / pandas 标量
+    if hasattr(obj, 'item'):
+        try:
+            return sanitize(obj.item())
+        except Exception:  # noqa: BLE001
+            pass
+    if hasattr(obj, 'to_dict'):
+        try:
+            return sanitize(obj.to_dict())
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        if obj != obj:  # NaN-like
+            return None
+    except Exception:  # noqa: BLE001
+        pass
+    return str(obj)
+
+
+def jdumps(obj) -> str:
+    return json.dumps(sanitize(obj), ensure_ascii=False, allow_nan=False)
+
+
+def load_settings() -> dict:
+    settings = dict(DEFAULT_SETTINGS)
+    try:
+        if CONFIG_FILE.exists():
+            data = json.loads(CONFIG_FILE.read_text(encoding='utf-8'))
+            if isinstance(data, dict):
+                for k in DEFAULT_SETTINGS:
+                    if k in data and isinstance(data[k], str):
+                        settings[k] = data[k]
+    except Exception:  # noqa: BLE001
+        pass
+    return settings
+
+
+def save_settings(settings: dict):
+    clean = {k: str(settings.get(k) or '') for k in DEFAULT_SETTINGS}
+    CONFIG_FILE.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding='utf-8')
+    try:
+        os.chmod(CONFIG_FILE, 0o600)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def load_history() -> list[dict]:
+    try:
+        if HISTORY_FILE.exists():
+            data = json.loads(HISTORY_FILE.read_text(encoding='utf-8'))
+            if isinstance(data, list):
+                return data
+    except Exception:  # noqa: BLE001
+        pass
+    return []
+
+
+def append_history(rec: dict):
+    with HISTORY_LOCK:
+        hist = load_history()
+        hist.insert(0, sanitize(rec))
+        hist = hist[:30]
+        try:
+            HISTORY_FILE.write_text(json.dumps(hist, ensure_ascii=False, indent=1), encoding='utf-8')
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def log_error(msg: str):
+    try:
+        with open(LOG_DIR / 'server.log', 'a', encoding='utf-8') as f:
+            f.write(f'[{time.strftime("%Y-%m-%d %H:%M:%S")}] {msg}\n')
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def safe_name(name: str) -> str:
+    base = Path(str(name)).name
+    return ''.join(ch for ch in base if ch not in '\\/:*?"<>|') or 'upload.xlsx'
+
+
+def ingest_to_payload(job_id: str, res: dict) -> dict:
+    info = dict(res['info'])
+    mapping = dict(res['mapping'])
+    info['header_labels'] = info.get('header_labels') or []
+    clean_mapping = {
+        'sheet': mapping.get('sheet'),
+        'header_row': mapping.get('header_row'),
+        'unit': mapping.get('unit'),
+        'default_year': mapping.get('default_year'),
+        'columns': mapping.get('columns') or {},
+        'source': mapping.get('source'),
+        'unit_guessed': bool(mapping.get('unit_guessed')),
+        'confidence': mapping.get('confidence'),
+        'notes': mapping.get('notes') or '',
+        'skip_row_patterns': mapping.get('skip_row_patterns') or ['合计', '小计', '总计'],
+    }
+    profiles = []
+    for p in res.get('profiles', []):
+        profiles.append({
+            'name': p['name'], 'n_rows': p['n_rows'], 'n_cols': p['n_cols'],
+            'header_row_guess': p['header_row_guess'],
+            'preview_rows': p['preview_rows'],
+            'column_stats': p.get('column_stats', []),
+        })
+    return {
+        'ok': True,
+        'job_id': job_id,
+        'file_name': res['file_name'],
+        'mode': res['mode'],
+        'ai_error': res['ai_error'],
+        'mapping': clean_mapping,
+        'info': info,
+        'diagnosis': res['diagnosis'],
+        'preview': res['preview'],
+        'profiles': profiles,
+        'fields': [{'key': k, 'label': lab, 'required': req} for k, lab, req in smart_ingest.ALL_FIELDS],
+    }
+
+
+def prepare_job_from_path(path: Path, display_name: str | None = None, mapping: dict | None = None) -> dict:
+    job_id = uuid.uuid4().hex[:12]
+    settings = load_settings()
+    res = smart_ingest.ingest_file(path, settings=settings, mapping=mapping)
+    payload = ingest_to_payload(job_id, res)
+    if display_name:
+        payload['file_name'] = display_name
+        res['file_name'] = display_name
+    with JOBS_LOCK:
+        JOBS[job_id] = {'id': job_id, 'path': path, 'result': res, 'created': time.time(), 'running': False}
+        # 只保留最近 20 个任务，避免内存无限增长
+        if len(JOBS) > 20:
+            for old in sorted(JOBS.values(), key=lambda j: j['created'])[:-20]:
+                JOBS.pop(old['id'], None)
+    return payload
+
+
+def _history_codes() -> set[str]:
+    """预置历史账龄库里的公司代码集合（用于提示哪些公司会走行业回退）。"""
+    codes: set[str] = set()
+    try:
+        with open(DATA_DIR / '历史账龄库.csv', 'r', encoding='utf-8-sig', newline='') as f:
+            for row in csv.DictReader(f):
+                c = str(row.get('股票代码') or '').strip()
+                if c:
+                    codes.add(c.zfill(6) if c.isdigit() else c)
+    except Exception:  # noqa: BLE001
+        pass
+    return codes
+
+
+def _norm_code(v) -> str:
+    s = str(v if v is not None else '').strip()
+    if s.endswith('.0') and s[:-2].isdigit():
+        s = s[:-2]
+    return s.zfill(6) if s.isdigit() else s
+
+
+def run_job_worker(job: dict, q: 'queue.Queue'):
+    """在后台线程中运行真实流水线，并把事件放进队列供 SSE 推送。"""
+    def cb(ev: dict):
+        q.put(dict(ev))
+
+    try:
+        res = job['result']
+        df = res['df']
+        warnings = list(res['info'].get('warnings', []))
+        # 提示行业回退：不在历史库里的公司只能拿到行业迁徙率基准，不是公司自身迁徙率
+        try:
+            known = _history_codes()
+            input_codes = {_norm_code(c) for c in df['code'].tolist()} if 'code' in df.columns else set()
+            unknown = [c for c in input_codes if c and c not in known and not c.startswith('ROW')]
+            if unknown:
+                shown = '、'.join(unknown[:5]) + (' 等' if len(unknown) > 5 else '')
+                warnings.append(f'{len(unknown)} 家公司（{shown}）不在预置历史账龄库中：如本次输入含该公司多年数据会用其自身迁徙，否则按行业同档中位数回退；披露对比仅在表内自带披露率列或判分答案库收录时才显示')
+        except Exception:  # noqa: BLE001
+            pass
+        meta = {
+            'file_name': res['file_name'],
+            'mode': res['mode'],
+            'sheet': res['info'].get('sheet'),
+            'header_row': res['info'].get('header_row'),
+            'unit': res['info'].get('unit'),
+            'source': (res['mapping'] or {}).get('source'),
+            'ai_error': res.get('ai_error'),
+            'warnings': warnings,
+        }
+        q.put({'stage': 'run', 'status': 'running', 'message': f'开始运行：{res["file_name"]}'})
+        out = ecl_pipeline.run_pipeline(job['path'], out_dir=OUT_DIR, base=RES_DIR,
+                                        progress=cb, prepared_df=df, meta=meta)
+        outputs = {k: (Path(v).name if v else None) for k, v in out['outputs'].items()}
+        meta['warnings'] = warnings
+        if out['n_valid'] > 0 and len(out['results']) < out['n_valid']:
+            warnings.append(f'有 {out["n_valid"] - len(out["results"])} 行通过校验但未进入盲算（年份无法解析或口径不完整），请检查年份/账龄列')
+        if not outputs.get('docx'):
+            warnings.append('Word 报告未生成：本机缺少 python-docx 组件')
+        if not outputs.get('pptx'):
+            warnings.append('PPT 汇报未生成：本机缺少 python-pptx 组件')
+        summary = []
+        for r in out['results']:
+            summary.append({
+                'code': r.get('code'), 'name': r.get('name'), 'year': r.get('year'),
+                'mode': r.get('mode'), 'm0_rate': r.get('m0_rate'), 'm1_rate': r.get('m1_rate'),
+                'disclosed_rate': r.get('disclosed_rate'), 'diff_m0_vs_disclosed_pp': r.get('diff_m0_vs_disclosed_pp'),
+                'actual_writeoff': r.get('actual_writeoff'),
+            })
+        rec = {
+            'id': uuid.uuid4().hex[:8],
+            'timestamp': out['timestamp'],
+            'file_name': res['file_name'],
+            'mode': res['mode'],
+            'n_input': out['n_input'],
+            'n_valid': out['n_valid'],
+            'n_errors': len(out['errors']),
+            'warnings': warnings,
+            'outputs': outputs,
+            'summary': summary[:50],
+        }
+        append_history(rec)
+        q.put({'stage': 'finished', 'ok': True, 'result': {
+            'timestamp': out['timestamp'], 'n_input': out['n_input'], 'n_valid': out['n_valid'],
+            'errors': sanitize(out['errors']), 'results': sanitize(out['results']),
+            'outputs': outputs, 'meta': meta,
+        }})
+    except Exception as e:  # noqa: BLE001
+        log_error('run_job_worker error:\n' + traceback.format_exc())
+        q.put({'stage': 'error', 'message': str(e), 'detail': traceback.format_exc()[-1500:]})
+    finally:
+        job['running'] = False
+        q.put(None)
+
+
+# ---------------------------------------------------------------------------
+# HTTP Handler
+# ---------------------------------------------------------------------------
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'ECLAgent/' + APP_VERSION
+
+    def log_message(self, fmt, *args):  # 安静日志
+        pass
+
+    # ---------- helpers ----------
+    def _send(self, code: int, body: bytes = b'', ctype: str = 'application/json; charset=utf-8', extra: dict | None = None):
+        try:
+            self.send_response(code)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            if extra:
+                for k, v in extra.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            if self.command != 'HEAD':
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _json(self, obj, code: int = 200):
+        self._send(code, jdumps(obj).encode('utf-8'))
+
+    def _read_json_body(self) -> dict:
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+        except Exception:  # noqa: BLE001
+            length = 0
+        raw = self.rfile.read(min(length, 2_000_000)) if length > 0 else b'{}'
+        try:
+            data = json.loads(raw.decode('utf-8'))
+            return data if isinstance(data, dict) else {}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _origin_ok(self) -> bool:
+        """防 DNS rebinding / 跨站表单静默提交：有 Origin 时必须是本机来源。"""
+        origin = self.headers.get('Origin', '')
+        if origin:
+            try:
+                o = urllib.parse.urlparse(origin)
+                if o.hostname not in ('127.0.0.1', 'localhost', '::1', self.headers.get('Host', '').split(':')[0]):
+                    return False
+            except Exception:  # noqa: BLE001
+                return False
+        if self.headers.get('Sec-Fetch-Site', '').lower() == 'cross-site':
+            return False
+        return True
+
+    def _serve_file(self, path: Path, download_name: str | None = None):
+        if not path.is_file():
+            return self._send(404, b'not found', 'text/plain; charset=utf-8')
+        ctype = mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
+        if path.suffix.lower() in ('.html', '.js', '.css', '.svg', '.json', '.md', '.txt'):
+            ctype = {'.html': 'text/html; charset=utf-8', '.js': 'application/javascript; charset=utf-8',
+                     '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.json': 'application/json; charset=utf-8',
+                     '.md': 'text/markdown; charset=utf-8', '.txt': 'text/plain; charset=utf-8'}.get(path.suffix.lower(), ctype)
+        extra = {}
+        if download_name:
+            extra['Content-Disposition'] = "attachment; filename*=UTF-8''" + urllib.parse.quote(download_name)
+        self._send(200, path.read_bytes(), ctype, extra)
+
+    # ---------- GET ----------
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        try:
+            if path in ('/', '/index.html'):
+                return self._serve_file(WEB_DIR / 'index.html')
+            if path.startswith('/static/'):
+                rel = path[len('/static/'):]
+                p = (WEB_DIR / rel).resolve()
+                if not p.is_relative_to(WEB_DIR.resolve()):
+                    return self._send(403, b'forbidden', 'text/plain')
+                return self._serve_file(p)
+            if path == '/favicon.ico':
+                return self._send(204)
+            if path == '/api/meta':
+                return self._json({
+                    'ok': True, 'app': 'ECL-Agent', 'version': APP_VERSION,
+                    'platform': platform.system(), 'work_dir': str(WORK_DIR),
+                    'has_sample': (DATA_DIR / '输入模板.xlsx').exists(),
+                })
+            if path == '/api/settings':
+                return self._json({'ok': True, 'settings': load_settings()})
+            if path == '/api/history':
+                return self._json({'ok': True, 'history': load_history()})
+            if path == '/api/download':
+                name = (qs.get('name') or [''])[0]
+                p = (OUT_DIR / name).resolve()
+                if not p.is_relative_to(OUT_DIR.resolve()) or not p.exists() or p.is_dir():
+                    return self._send(404, b'not found', 'text/plain; charset=utf-8')
+                return self._serve_file(p, download_name=p.name)
+            if path == '/api/run/stream':
+                return self._handle_sse(qs)
+            return self._send(404, b'not found', 'text/plain; charset=utf-8')
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as e:  # noqa: BLE001
+            log_error('GET error:\n' + traceback.format_exc())
+            return self._json({'ok': False, 'error': str(e)}, 500)
+
+    # ---------- POST ----------
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        try:
+            if not self._origin_ok():
+                return self._json({'ok': False, 'error': '拒绝跨站请求（仅允许本机界面调用）'}, 403)
+            if path == '/api/upload':
+                return self._handle_upload()
+            if path == '/api/sample':
+                return self._handle_sample()
+            if path == '/api/remap':
+                body = self._read_json_body()
+                job_id = body.get('job_id')
+                mapping = body.get('mapping')
+                with JOBS_LOCK:
+                    job = JOBS.get(job_id)
+                if not job:
+                    return self._json({'ok': False, 'error': '任务不存在或已过期，请重新上传文件'})
+                try:
+                    payload = prepare_job_from_path(job['path'], display_name=job['result']['file_name'], mapping=mapping)
+                    return self._json(payload)
+                except Exception as e:  # noqa: BLE001
+                    return self._json({'ok': False, 'error': str(e)})
+            if path == '/api/settings':
+                body = self._read_json_body()
+                cur = load_settings()
+                for k in DEFAULT_SETTINGS:
+                    if k in body and isinstance(body[k], str):
+                        cur[k] = body[k].strip()
+                save_settings(cur)
+                return self._json({'ok': True, 'settings': cur})
+            if path == '/api/settings/test':
+                body = self._read_json_body()
+                cur = load_settings()
+                for k in DEFAULT_SETTINGS:
+                    if k in body and isinstance(body[k], str) and body[k].strip() != '':
+                        cur[k] = body[k].strip()
+                ok, msg = smart_ingest.test_ai(cur)
+                return self._json({'ok': ok, 'message': msg})
+            if path == '/api/open-folder':
+                _open_folder(OUT_DIR)
+                return self._json({'ok': True, 'path': str(OUT_DIR)})
+            if path == '/api/shutdown':
+                self._json({'ok': True})
+                threading.Thread(target=_delayed_exit, daemon=True).start()
+                return
+            return self._send(404, b'not found', 'text/plain; charset=utf-8')
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as e:  # noqa: BLE001
+            log_error('POST error:\n' + traceback.format_exc())
+            return self._json({'ok': False, 'error': str(e)}, 500)
+
+    # ---------- handlers ----------
+    def _handle_upload(self):
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+        except Exception:  # noqa: BLE001
+            length = 0
+        if length <= 0:
+            return self._json({'ok': False, 'error': '没有收到文件内容'})
+        if length > 80 * 1024 * 1024:
+            return self._json({'ok': False, 'error': '文件过大（上限 80MB）'})
+        ctype = self.headers.get('Content-Type', '')
+        body = self.rfile.read(length)
+        msg = BytesParser(policy=email_default).parsebytes(
+            f'Content-Type: {ctype}\r\nMIME-Version: 1.0\r\n\r\n'.encode('utf-8') + body)
+        file_part = None
+        for part in msg.iter_parts():
+            if part.get_filename():
+                file_part = part
+                break
+        if file_part is None:
+            return self._json({'ok': False, 'error': '未找到上传文件字段'})
+        filename = safe_name(file_part.get_filename())
+        suffix = Path(filename).suffix.lower()
+        if suffix not in ('.xlsx', '.xlsm', '.xls', '.csv'):
+            return self._json({'ok': False, 'error': '仅支持 .xlsx / .xlsm / .xls / .csv 表格文件'})
+        data = file_part.get_payload(decode=True) or b''
+        if not data:
+            return self._json({'ok': False, 'error': '上传的文件是空的'})
+        stored = UPLOAD_DIR / f'{uuid.uuid4().hex[:8]}_{filename}'
+        stored.write_bytes(data)
+        try:
+            payload = prepare_job_from_path(stored, display_name=filename)
+        except Exception as e:  # noqa: BLE001
+            log_error('ingest error:\n' + traceback.format_exc())
+            payload = {'ok': False, 'error': f'读取表格失败：{e}'}
+        return self._json(payload)
+
+    def _handle_sample(self):
+        sample = DATA_DIR / '输入模板.xlsx'
+        if not sample.exists():
+            return self._json({'ok': False, 'error': '示例文件不存在'})
+        stored = UPLOAD_DIR / f'sample_{uuid.uuid4().hex[:6]}_输入模板.xlsx'
+        stored.write_bytes(sample.read_bytes())
+        try:
+            payload = prepare_job_from_path(stored, display_name='输入模板.xlsx（示例）')
+            return self._json(payload)
+        except Exception as e:  # noqa: BLE001
+            return self._json({'ok': False, 'error': str(e)})
+
+    def _handle_sse(self, qs: dict):
+        job_id = (qs.get('job') or [''])[0]
+        with JOBS_LOCK:
+            job = JOBS.get(job_id)
+        if not job:
+            return self._json({'ok': False, 'error': '任务不存在或已过期，请重新上传文件'})
+        res = job['result']
+        if not res['diagnosis']['ready']:
+            return self._json({'ok': False, 'error': '当前字段映射还不完整，请先补全必需字段：' + '、'.join(res['diagnosis']['missing'])})
+        with JOBS_LOCK:
+            if job.get('running'):
+                return self._json({'ok': False, 'error': '该任务正在运行中'})
+            job['running'] = True
+        q: 'queue.Queue' = queue.Queue()
+        th = threading.Thread(target=run_job_worker, args=(job, q), daemon=True)
+        th.start()
+        self.send_response(200)
+        self.close_connection = True
+        self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('Connection', 'close')
+        self.send_header('X-Accel-Buffering', 'no')
+        self.end_headers()
+        try:
+            while True:
+                try:
+                    ev = q.get(timeout=15)
+                except queue.Empty:
+                    self.wfile.write(b': keepalive\n\n')
+                    self.wfile.flush()
+                    continue
+                if ev is None:
+                    break
+                data = jdumps(ev)
+                self.wfile.write(f'data: {data}\n\n'.encode('utf-8'))
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+def _open_folder(path: Path):
+    try:
+        if IS_WIN:
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        elif IS_MAC:
+            subprocess.Popen(['open', str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.Popen(['xdg-open', str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _delayed_exit():
+    time.sleep(0.35)
+    os._exit(0)
+
+
+def serve(host: str = '127.0.0.1', port: int = 8765):
+    srv = ThreadingHTTPServer((host, port), Handler)
+    srv.daemon_threads = True
+    print(f'[ecl-agent] http://{host}:{port}  work_dir={WORK_DIR}', flush=True)
+    srv.serve_forever()
+    return srv
+
+
+if __name__ == '__main__':
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--host', default='127.0.0.1')
+    ap.add_argument('--port', type=int, default=int(os.environ.get('ECL_PORT', '8765')))
+    a = ap.parse_args()
+    serve(a.host, a.port)

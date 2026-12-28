@@ -1,0 +1,82 @@
+"""交付物生成与桌面启动辅助函数测试。"""
+from __future__ import annotations
+
+import socket
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from conftest import ROOT, http_json
+
+from core import pipeline, report_gen
+
+
+def _sample_results(tmp_path):
+    return pipeline.run_pipeline(ROOT / 'data' / '输入模板.xlsx', out_dir=tmp_path / 'o', base=ROOT)['results']
+
+
+def test_reports_contents_and_work_orders(tmp_path):
+    results = _sample_results(tmp_path)
+    outs = report_gen.generate_reports(results, [{'row': 9, 'code': '000001', 'name': '坏数据公司',
+                                                   'year': '2024', 'error': '账龄分档不完整'}],
+                                      tmp_path / 'out', '20260101_000000')
+    assert set(outs) == {'excel', 'markdown', 'docx', 'pptx'}
+    for k in ('excel', 'markdown'):
+        assert Path(outs[k]).is_file(), k
+    df = pd.read_excel(outs['excel'], sheet_name='对比结果')
+    assert len(df) == len(results)
+    for col in ['股票代码', '公司', '年份', '盲算M0(%)', '公司自披露(%)', 'M0与披露差(pp)', '历史均值基准(%)', '行业平均(%)']:
+        assert col in df.columns
+    orders = pd.read_excel(outs['excel'], sheet_name='复核工单(模拟)')
+    # 中联重科 2024 差 13.58pp > 3pp，应进工单；输入错误行也应进工单
+    assert any((orders['公司'] == '中联重科') & (orders['年份'].astype(str) == '2024'))
+    assert any(orders['公司'] == '坏数据公司')
+    md = Path(outs['markdown']).read_text(encoding='utf-8')
+    assert '中联重科' in md and '盲算M0' in md and '坏数据公司' in md
+    assert 'Agent A/B 不读取公司披露答案' in md
+    # 阈值以下的样本（三一重工 2024 +1.4pp）不进工单
+    assert not any((orders['公司'] == '三一重工') & (orders['年份'].astype(str) == '2024'))
+
+
+def test_reports_empty_and_missing_disclosure(tmp_path):
+    outs = report_gen.generate_reports([], [], tmp_path / 'out', '20260101_000001')
+    assert Path(outs['excel']).is_file() and Path(outs['markdown']).is_file()
+    md = Path(outs['markdown']).read_text(encoding='utf-8')
+    assert '有效样本：0' in md
+
+    # 未收录披露值（disclosed_rate/diff 为 None）也不能格式化崩溃
+    rows = [
+        ['股票代码', '公司名称', '年份', '应收账款合计', '1年以内', '1-2年', '2-3年', '3-4年', '4-5年', '5年以上'],
+        ['688777', '无披露公司', 2024, 1000, 600, 200, 100, 50, 30, 20],
+    ]
+    from conftest import save_xlsx
+    p = save_xlsx(tmp_path / 'nodisc.xlsx', rows)
+    res = pipeline.run_pipeline(p, out_dir=tmp_path / 'o2', base=ROOT)
+    outs2 = report_gen.generate_reports(res['results'], res['errors'], tmp_path / 'out2', '20260101_000002')
+    assert Path(outs2['excel']).is_file()
+    md2 = Path(outs2['markdown']).read_text(encoding='utf-8')
+    assert '无披露公司' in md2
+    df2 = pd.read_excel(outs2['excel'], sheet_name='对比结果')
+    assert pd.isna(df2.iloc[0]['公司自披露(%)'])
+
+
+def test_openpyxl_and_excel_reading_do_not_modify_input(tmp_path):
+    before = (ROOT / 'data' / '输入模板.xlsx').read_bytes()
+    _sample_results(tmp_path)
+    after = (ROOT / 'data' / '输入模板.xlsx').read_bytes()
+    assert before == after
+
+
+def test_desktop_port_and_instance_helpers(api_server):
+    import app.desktop as desktop
+    # 已被占用的端口不是 free
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('127.0.0.1', 0))
+        s.listen(1)
+        busy = s.getsockname()[1]
+        assert desktop._port_free(busy) is False
+    assert desktop._port_free(busy) in (True, False)
+    # 已运行的本应用端口可被识别
+    assert desktop._is_our_app(api_server['port']) is True
+    assert desktop._is_our_app(1) is False

@@ -1,0 +1,18 @@
+{
+  "template": {
+    "n_input": 4,
+    "n_valid": 4,
+    "n_results": 4,
+    "n_errors": 0,
+    "results_sha256": "3c661bf01e28f5c8012b0300746d42ada2ed0bec5b29b5fb6aeb13327ede5f14",
+    "errors_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "history_numeric": {
+    "n_input": 163,
+    "n_valid": 151,
+    "n_results": 151,
+    "n_errors": 12,
+    "results_sha256": "ef501778ebb41c9011fdc87248c109f9263fd988f19606ef572add9d16e27294",
+    "errors_sha256": "2db020c00629b71668f40908488de953d1ac19acb6404528ebdf7a925752a535"
+  }
+}

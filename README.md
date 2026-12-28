@@ -1,0 +1,142 @@
+# ECL Agent · 应收账款预期信用损失三 Agent 计量台
+
+**不是演示壳子**：拖进任意 Excel/CSV 应收账款账龄表，AI（或内置规则）读懂表头和口径 → 三个 Agent 按真实流水线盲算 → 生成 Excel/Word/PPT/Markdown 交付物与复核工单。双击 Windows exe 即可运行，纯本地、无 Langflow、无硬编码数据。
+
+![首页](docs/screenshots/01-home.png)
+
+## 它能做什么
+
+- **任意表格读入**：`.xlsx / .xlsm / .xls / .csv`，支持多 sheet、前置标题行、多级表头、合并/说明行、`万元/千元/元/百万元/亿元` 单位、`2024` / `2024年` / `2024-12-31` / `2024H1` 等年份写法、百分比/小数计提率。
+- **AI 智能识表（可选）**：兼容任意 OpenAI 接口（Base URL + API Key + 模型名，内置 DeepSeek / OpenAI / Ollama 预设）。没配置 Key 时自动退回内置规则；AI 失败也自动回退规则，不会让程序卡死。
+- **可手动修正的字段映射**：左侧 14 个标准字段逐列下拉选择，实时显示列样例；改完「按当前映射重新解析」，预览与有效性检查立即更新，支持从零手工映射任何乱表。
+- **真实三 Agent 流水线 + 实时画布**：Agent A 校验勾稽 → Agent B 盲算 M0/M1（不读披露答案）→ Agent C 判卷对比 → 生成交付物。画布节点、连线标签、进度脉冲由真实 SSE 事件驱动；点击任意节点可查看输入、公式、逐家明细与口径。
+- **交付物**：`outputs/` 下生成 Excel 对比底稿（含复核工单 sheet）、Word 报告、PPT 汇报、Markdown 摘要；差异 > 3pp 自动列复核工单；结果支持网页下载、历史记录回看。
+- **桌面启动**：`ECL计量Agent.exe`（onedir 绿色版）自动选空闲端口（8765–8785）、已启动则直接打开浏览器；服务只监听 `127.0.0.1`。
+
+![字段映射](docs/screenshots/02-prepare.png)
+
+![流水线画布与结果](docs/screenshots/03-workbench.png)
+
+![节点详情抽屉](docs/screenshots/04-drawer.png)
+
+## 快速开始
+
+### 方式一：Windows 绿色版（推荐）
+
+1. 打开 GitHub 仓库的 **Actions** 页面，进入最近一次成功的 `test-and-build-windows` 运行，下载 artifact **`ECL计量Agent-windows-x64`**（zip）。
+2. 解压整个文件夹，双击 **`ECL计量Agent.exe`**（首次启动会打开浏览器页面 `http://127.0.0.1:8765`）。
+3. 把任意 Excel/CSV 拖进页面，或点「用示例数据试跑」。
+
+> 未签名 exe 首次运行可能被 SmartScreen / 杀毒软件提示，属未签名程序的常见误报，选择「仍要运行」即可。
+
+### 方式二：从源码运行
+
+```bash
+python -m pip install -r requirements.txt
+python app/desktop.py                 # 自动打开浏览器；可加 --port 8765 --no-browser
+# 或只起服务：
+python app/server.py --port 8765
+# 跑测试：
+python -m pip install -r requirements-dev.txt
+pytest -q
+```
+
+## AI 识表怎么配
+
+点页面右上角「设置」：
+
+| 服务 | Base URL | 模型示例 |
+|---|---|---|
+| DeepSeek | `https://api.deepseek.com/v1` | `deepseek-chat` |
+| OpenAI | `https://api.openai.com/v1` | `gpt-4o-mini` |
+| 本地 Ollama | `http://127.0.0.1:11434/v1` | `qwen2.5:14b` |
+| 其他兼容服务 | 以 `/v1` 结尾的地址或完整 `/chat/completions` 地址 | 自填 |
+
+- API Key 只写入本机工作目录的 `ecl_agent_config.json`（已在 `.gitignore` 中），不会入库、不会随仓库分发；界面/接口返回不回显 Key。
+- 点「测试连接」会请求一次模型接口确认可用；不填 Key 时页面显示「内置规则识表」，所有功能仍可用。
+
+## 使用流程
+
+1. **拖入表格 / 示例数据**：后端自动读 sheet、猜表头行、识别单位和字段；页面显示「已识别 N 行、跳过 M 行」与逐字段来源。
+2. **检查映射**：左侧可改 sheet、表头行、金额单位、默认年份、14 个字段对应列（含 `3年以上合并` 档）；右侧预览标准化后的数据与缺失项提示。必需项 = 应收账款合计 + 六档齐全（或 1年以内/1-2年/2-3年/3年以上合并四档）。
+3. **开始计量**：画布实时展示 A→B→C→交付物 的状态与数据流；完成后出现结果表、统计卡片、提示与下载按钮。
+4. **查看/下载**：点节点看明细；或点「打开输出文件夹」直接拿到 `outputs/` 下的文件。
+
+### 任意表怎么被读懂（两套机制 + 人工兜底）
+
+- **AI 语义映射**：把每个 sheet 前 12 行原始网格 + 列统计发给你配置的模型，要求返回严格的 JSON 映射（sheet/表头行/单位/字段列/跳过行）。对不支持的 `response_format` 服务自动去掉该参数重试一次；AI 结果缺必需字段时自动回退规则。
+- **内置规则兜底**：中英文表头正则（含账龄、应收账款合计、披露计提率、实际核销、代码/名称/年份）、单位词识别、合计行识别、多 sheet 打分选表；不联网也能处理常见中英文报表。
+- **手动映射**：完全看不出含义的列名，在左侧下拉指定即可，无需重传文件。
+
+## 三 Agent 与数据隔离
+
+```
+用户表格 ──► Agent A 读入校验 ──► Agent B 盲算 M0/M1 ──► [盲算锁定] ──► Agent C 判卷对比 ──► 交付物
+             结构/勾稽/口径        仅用账龄+历史迁徙/宏观      才读取判分答案库(35家公司)       Excel/Word/PPT/MD/工单
+```
+
+- **Agent A/B 不读取公司披露率与判分答案**；Agent C 在盲算锁定后才读答案库做对比。代码层面 A/B 结果里不含 `disclosed_rate`、`actual_writeoff` 字段（有测试断言）。
+- 若拖入的公司不在 35 家判分答案库中：
+  - 若表内自带**多年六档账龄**，可用自身相邻年度迁徙率；
+  - 否则按历史库同档位中位数（行业回退）计算，并在结果里给出提示；
+  - 若表内自带「披露计提率 / 本期核销」列，Agent C 会用**表内自带值**做对比，并标注「表内自带」，不会冒充答案库数据。
+- 若上传的行与历史库同公司同年，以用户上传为准（可做假设情景覆盖）。
+
+## 目录结构
+
+```
+ecl-agent/
+├─ app/
+│  ├─ desktop.py        桌面启动入口（自动端口、打开浏览器、错误弹窗/日志）
+│  └─ server.py         本地 HTTP 服务（127.0.0.1，静态页面 + API + SSE）
+├─ core/
+│  ├─ pipeline.py       A→B→C 流水线、字段标准化、事件回调
+│  ├─ smart_ingest.py   任意 Excel/CSV 读取、规则/AI 映射、单位/年份/比率解析
+│  ├─ ecl_core_std.py   纯 Python 计算内核（OLS、损失率、中位数）
+│  └─ report_gen.py     Excel/Word/PPT/Markdown/复核工单
+├─ web/                 index.html / style.css / app.js（无前端框架、无外部 CDN）
+├─ data/                35 家历史账龄库、核销标签、宏观时序、判分答案库、输入模板
+├─ docs/                方法契约、汇报稿、测试记录、优化建议、截图
+├─ tests/               pytest 自动化测试 + 老版本回归金标准 golden.json
+├─ scripts/package.py   Windows 绿色 zip 打包
+├─ ECL-Agent.spec       PyInstaller onedir 构建配置
+└─ .github/workflows/build.yml   测试 + Windows exe 构建 + 冒烟测试 + artifact
+```
+
+## 测试与验证
+
+```bash
+pytest -q     # 52 passed
+```
+
+覆盖：老版本数值回归（模板 4 行 + 历史 163 个数字年份行，逐字段与老版本一致，金标准哈希见 `tests/golden.json`）、2026H1 半年报年份、乱表/英文表/合并档/元与万元/CSV 编码、手动映射、AI mock 请求与重试/回退、文件上传与路径穿越/跨站拦截、SSE 流水线事件顺序、下载与历史、报告与工单、桌面端口辅助。详见 [docs/测试与验证记录.md](docs/测试与验证记录.md)。
+
+**强调**：算法/公式未改动；只增加了输入标准化与进度回调。唯一与老版本的行为差异是修复了老版本遇到 `2026H1` 时 `int('2026H1')` 崩溃的问题（老版本对 2021 年无历史迁徙对的 0 基线行为按原样保留）。
+
+## 已知限制（诚实版）
+
+- 这是本地工具，不是多用户服务：没有账号体系，服务只绑定 `127.0.0.1`，请勿直接暴露到公网。
+- Windows exe 未做代码签名，SmartScreen/杀毒误报需要用户手动放行；企业内分发建议自签名或做代码签名。
+- Word/PPT 报告依赖 `python-docx` / `python-pptx`；官方构建的 Windows 包已包含，本地源码环境缺库时会自动跳过对应文件并在结果里提示。
+- 判分答案库仅覆盖研究样本 35 家公司（2021–2026H1）；其他公司只能走自身多年迁徙/行业回退，或使用表内自带披露值对比。
+- 2021 年没有可用的前一年迁徙对，按老版本口径迁徙率全 0（ECL 仅来自 5年以上/3年以上吸收档）；这是为严格回归保留的历史行为，不建议用 2021 单年做模型优劣结论。
+- 前瞻因子 OLS 只有 3 个年度点，统计不显著时回退为 1.0；模型局限详见 [docs/优化建议.md](docs/优化建议.md)。
+
+## 研究结论（本项目方法背景）
+
+- 样本：35 家工程机械行业公司、198 份年报/半年报；判分答案库来源为年报自披露坏账准备/综合计提率。
+- 盲算回测：盲算 M0 与公司自披露综合计提率的截面相关性 0.83–0.94；公平增量回测中 MAE 从 0.407pp 降至 0.319pp（−21.7%），逐公司胜率 44.9%，宏观前瞻因子显著性不足。
+- 因此产品把 M0/M1/历史均值/行业均值并列展示，定位为**辅助复核与差异定位工具**，不宣称替代公司财务判断。
+
+## 构建 Windows 绿色版
+
+GitHub Actions 在每次 push / PR 时自动跑测试；测试通过后由 `windows-latest` 构建 onedir 并上传 artifact。本地 Windows 构建：
+
+```powershell
+pip install -r requirements.txt pyinstaller
+pyinstaller --noconfirm --clean ECL-Agent.spec
+python scripts/package.py
+# 产物：dist\ECL计量Agent-windows-x64.zip
+```
+
+构建说明：不包含 Langflow / LangChain；PyInstaller 关闭 UPX 以降低杀毒误报；`datas` 把 `web/data/docs` 打进 `_internal`，exe 同级的 `outputs/` 与 `logs/` 为可写工作目录。
