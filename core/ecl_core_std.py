@@ -1,5 +1,5 @@
-"""ECL 计算内核（纯 Python 标准库版，可直接嵌入 Coze / 任意低代码平台代码节点）。
-不依赖 numpy/pandas，不联网、不读公司自披露答案。
+"""ECL 计算内核（纯 Python 标准库版，可嵌入本地服务或其他 Python 代码）。
+不依赖 numpy/pandas，不联网、不读取公司披露数据。
 """
 import math
 

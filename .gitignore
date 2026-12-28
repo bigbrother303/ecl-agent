@@ -21,3 +21,6 @@ dist/
 Thumbs.db
 .idea/
 .vscode/
+
+# 子代理运行产物
+.pi/

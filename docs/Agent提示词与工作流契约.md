@@ -1,125 +1,92 @@
-# 三 Agent 提示词与工作流契约（低代码多智能体平台编排直接可用）
+# Agent 职责、提示词与数据契约（本地实现）
 
-> 本地等价可执行版本：`06_本地多Agent盲算流水线.py`（已跑通，现场演示命令 `python3 06_本地多Agent盲算流水线.py`）。
-> 计算内核 `ecl_core_std.py` 为纯 Python 标准库，无需 numpy/pandas，可直接粘贴进平台「代码节点」。
+> 适用版本：当前仓库 `app/server.py`、`core/pipeline.py`、`core/smart_ingest.py`、`core/report_gen.py`、`core/ecl_core_std.py`。
+> 本文只描述仓库中真实存在的实现与文件，不再引用旧项目脚本。
 
-## 0. 平台编排的防作弊布线（最重要）
+## 0. 先明确“三个 Agent”的含义
 
-工作流里**绝对不要**把 `answer_key.csv` 挂到公共知识库让全流程检索！按数据流向分开挂载：
+本项目的 **Agent A / B / C 是三个确定性的程序角色（代码阶段）**，不是三个带工具权限的 LLM：
 
-```mermaid
-flowchart LR
-    U[用户输入: 公司代码 600031 + 评估年 2024] --> A[Agent A 信息读入与勾稽校验]
-    DB1[(blind_input.csv<br/>仅账龄题目)] --> A
-    DB2[(宏观时序.csv)] --> A
-    A -->|valid JSON 校验通过| B[Agent B ECL 盲算<br/>代码节点调 ecl_core_std]
-    DB3[(history_labels_writeoff.csv<br/>仅历史已实现核销，无自披露率)] --> B
-    B -->|锁定预测 JSON 不再改| C[Agent C 判卷与对比报告]
-    DB4[(answer_key.csv<br/>公司自披露答卷)] -->|只在 C 节点后挂接/后读取| C
-    C --> O[输出对比报告 Markdown<br/>盲算 vs 公司 vs 次年核销 + 页码出处]
+- **LLM 只在导入阶段使用**：`core/smart_ingest.py` 的 `ai_map()` 把工作表预览发给用户配置的 OpenAI 兼容接口，由模型返回字段映射 JSON；不发送工具定义，不执行模型返回的代码/命令；未配置或失败时回退内置规则。
+- **Agent A（校验）**：`core/pipeline.py: agent_a_validate()`。
+- **Agent B（盲算）**：`core/pipeline.py: agent_b_compute()`，只使用账龄、历史迁徙、历史核销标签与宏观时序；不读取判分参考数据。
+- **Agent C（判卷与报告）**：`core/pipeline.py: agent_c_judge()` 与 `core/report_gen.py: generate_reports()`；盲算完成并锁定后才读取 `data/判分参考_公司披露值.csv`（可用环境变量 `ECL_ANSWER_KEY` 指向仓库外文件），或在用户表格自带披露率列时使用表内自带值（`disclosed_source='input'`）。
+
+数据流：
+
+```
+用户 Excel/CSV
+  -> core/smart_ingest.py（可选 LLM/规则/手动字段映射 + 单位/年份/计提率口径解析）
+  -> Agent A 校验（必需字段、账龄完整性、勾稽容差 ±2 千元）
+  -> Agent B 盲算（历史迁徙率/自身迁徙率 -> h -> M0；OLS 前瞻因子 -> M1）
+  -> Agent C 判卷（答案库或表内自带披露值、行业平均、差异与 3pp 复核工单）
+  -> core/report_gen.py（Excel / Word / PPT / Markdown）
 ```
 
-**防泄题三条硬规则**（评审问「怎么保证 AI 没抄答案」时直接答）：
-1. **输入字段物理隔离**：`blind_input.csv` 经程序检查不含 `prov`、`rate`、`writeoff`、`计提`、`核销`、`坏账` 字段；Agent A/B 的系统提示词与输入上下文里根本不出现答案列。
-2. **历史标签 ≠ 当期答案**：B 只能用 `history_labels_writeoff.csv`（历史年份**已真实发生**的核销）训练 OLS 前瞻系数；当期 T 年的公司自披露计提率从不出现在 B 的输入里。
-3. **判卷后置**：C 在收到 B 锁定的 JSON 之后才开始读 `answer_key.csv`，只做对照与差异解释，不允许回头改 B 的数字。
+## 1. 可选 AI 识表契约（`core/smart_ingest.py`）
 
----
+`ai_map()` 请求体只包含：`model`、`temperature=0`、`messages`（系统提示 + 工作表预览 JSON）；服务不支持 `response_format` 时去掉该参数重试一次。
 
-## 1. Agent A：信息读入与勾稽校验
+发给模型的工作表预览包含：sheet 名、行列数、每列表头猜测、最多前 12 行（单元格截断到 36 字）、列统计。不发送：本地文件路径、环境变量、配置文件、API Key、判分参考数据。
 
-### 平台配置
-- 类型：大模型节点 + 代码节点前置校验（建议先用代码节点做确定性勾稽，再让 LLM 整理成 JSON，避免 LLM 改数）。
-- 输入：`code`（字符串，如 `"600031"`）、`year`（字符串，如 `"2024"`）。
-- 数据源：`blind_input.csv`、`宏观时序.csv`。
+模型返回 JSON 被严格限制为：
 
-### 系统提示词（直接粘贴）
-```
-你是 ECL 数据读入与质检员（Agent A）。你的唯一职责是按公司代码和年份读取盲算输入数据，做结构与勾稽检查，输出严格 JSON。
+- `sheet`：工作簿中的 sheet 名（不存在时按名称模糊匹配/回退）；
+- `header_row`：表头行（1-based）；
+- `unit`：金额单位（`元/千元/万元/百万元/亿元`）；
+- `rate_unit`：可选，计提率写法（`auto/decimal/percent`）；AI 提示词不强制要求返回，缺省为 `auto`，可在界面手动选择；
+- `columns`：仅允许 `code/name/year/ar_total/age_1y/age_1_2y/age_2_3y/age_3_4y/age_4_5y/age_5py/age_3py_merged/disclosed_comp_rate/actual_writeoff/prov_total` 等白名单字段；未知字段与 null 被忽略；
+- `default_year`、`skip_row_patterns`、`confidence`、`notes`。
 
-【硬规则】
-1. 你只能使用输入给你的 blind_input（应收账款账龄）与 macro（宏观指标）字段。严禁索要、猜测或补写公司的坏账准备、预期信用损失率、组合计提率、核销额。
-2. 不得修改输入的任何数字，不得对缺失档位做插值或估算；缺失就填 null 并在 checks 说明。
-3. 勾稽规则：当六档账龄齐全（age_1y..age_5py 全非 null 且 age_3py_merged 为 null）时，计算六档之和减去 ar_total 的差额；若绝对值 > 2.0（千元容差），返回 ok=false 并在 error 写明差额。非标准六档返回 ok=true、complete6=false。
-4. 只输出 JSON，不要 Markdown 代码块外的解释文字。
+解析结果必须先在界面映射面板可见，用户点击「开始计量」后才运行流水线。模型输出异常时回退内置规则或提示手动映射。
 
-【输出 JSON 契约】
-{"ok": true/false, "code": "...", "name": "...", "year": "...", "report_kind": "年报/半年报",
- "complete6": true/false, "ar_total": 数字, "ages": {"age_1y":数字,"age_1_2y":数字,"age_2_3y":数字,"age_3_4y":数字,"age_4_5y":数字,"age_5py":数字},
- "age_3py_merged": 数字或null, "macro": {"exc_yoy_pct":数字,"pmi":数字,"pmi_label":"..."},
- "checks": ["..."], "error": null}
-```
+## 2. Agent A：输入校验（确定性）
 
----
+入口：`agent_a_validate(df)`。
 
-## 2. Agent B：ECL 盲算（代码节点为主，LLM 只负责解释）
+- 必需：`ar_total`（正数）、`year`（可解析出 4 位年份）、六档齐全或 `age_3py_merged` 四档齐全；
+- 六档勾稽：`|sum(age_*) - ar_total| <= 2.0` 千元；四档：`|age_1y+age_1_2y+age_2_3y+age_3py_merged - ar_total| <= 2.0`；
+- 异常行写入 `errors`，行号优先使用 `_src_row`（原表实际行号）。
 
-### 平台配置
-- 用**代码节点（Python 标准库）**执行计算，不让 LLM 心算乘法或回归（这是「工程含量高且算得准」的关键）。
-- 输入：A 的 JSON + 历史迁徙所需的 `blind_input`（仅 ≤T 年账龄）+ `history_labels_writeoff.csv`（历史核销标签）。
-- 代码：把 `ecl_core_std.py` 的 `median` / `compute_loss_rates` / `ols` 粘贴到代码节点。
+## 3. Agent B：盲算与前瞻因子（确定性）
 
-### Coze / 低代码 Python 代码节点入口模板（标准库版）
-```python
-# Coze Python 代码节点入口形如 async def main(args)
-async def main(args):
-    # args["m"] 为 [m0..m4] 迁徙率，args["balances"] 为六档余额
-    m = args["m"]
-    bals = args["balances"]
-    h = compute_loss_rates(m, 1.0)  # 粘贴 ecl_core_std 中的 compute_loss_rates
-    ecl_m0 = sum(b * hi for b, hi in zip(bals, h))
-    ar_total = sum(bals)
-    return {
-        "h": [round(x, 4) for x in h],
-        "m0_ecl_rate": round(ecl_m0 / ar_total, 6),
-        "m0_ecl_amt": round(ecl_m0, 2),
-        "forward_factor": args.get("forward_factor", 1.0),
-        "m1_ecl_rate": round((ecl_m0 * args.get("forward_factor", 1.0)) / ar_total, 6)
-    }
-```
-（`forward_factor` 的计算：用 ≤T 已实现的 `(Z_s, w_{s+1})` 年度对调 `ols` 函数求一元回归 `y = a + b·Z`，`ŷ_{T+1}=a+b·Z_T`，`factor = min(2.0, max(0.5, ŷ/ybar))`；当年度对少于 3 个时取 `1.0`。与 `06_本地多Agent盲算流水线.py` 完全等价。）
+入口：`agent_b_compute(rows, hist, labels, macro)`。
 
-### LLM 解释节点系统提示词（接在代码节点后）
-```
-你是 ECL 计量解释员（Agent B）。数值 JSON 已由代码节点算好，禁止改动或重新计算任何数字。
-请用 150 字以内解释：① 盲算 ECL 综合损失率是多少；② 哪个账龄档的迁徙率/历史损失率最高；③ 前瞻因子是放大还是缩小了损失（结合β正负号，β应为负表示景气越差前瞻损失越大）。
-若输入含 beta_info.note（样本不足3年未回归），必须如实说明「前瞻因子因样本不足未启用」，不得编造显著性。
-输出 JSON：{"ok": true, "code":"...", "year":"...", "prediction_locked": {...原样回传代码节点JSON...}, "brief": "..."}
-```
+- 迁徙率：全样本/行业各档中位数（`<=T` 的历史年度对，严格不使用未来数据）；新公司若输入表含自身多年六档数据，可优先使用自身相邻年度迁徙率；
+- 历史损失率：`compute_loss_rates(m, 1.0)` -> `h`；`M0 = sum(余额_j * h_j) / ar_total`；
+- 前瞻因子：用 `s in [2021, T-1]` 的宏观景气 `Z_s` 与 `w_{s+1}/ar_s` 做 OLS；
+  - 年度样本对 `< 3`、`T` 不在宏观时序中或缺少当期宏观 Z -> 因子 `1.0`（`fallback_reason` 标记原因）；
+  - 否则计算双侧 5% t 临界值（按自由度 `df = n - 2` 查表，大自由度使用保守临界值）；若 `|t| < 临界值` -> `forward_factor = 1.0`（`forward_significant=false`，`forward_fallback='not_significant'`），仍保留 `beta/t/r2/n_years` 供界面与报告展示；
+  - 仅当斜率显著时：`factor = min(2.0, max(0.5, yhat_T / ybar))`；
+  - `M1 = M0 * forward_factor`；
+- 结果缓存：迁徙率按 `(公司, T)`、前瞻因子按年度 `T`、历史均值按 `(公司, T)` 缓存，避免每行重算全量历史。
 
----
+## 4. Agent C：判卷与报告（确定性）
 
-## 3. Agent C：判卷与对比报告生成
+入口：`agent_c_judge(results, answer_key, fallback)`。
 
-### 输入（仅在此处接入答案）
-- B 锁定的 `prediction_locked`
-- `answer_key` 中该公司该期的 `disclosed_comp_rate`、`prov_total`、`prov_page`、`ages_page`、`actual_writeoff`（次年行取 `T+1` 年 `actual_writeoff`）
+- 先完成 B 阶段，C 才加载判分参考数据；
+- 优先匹配 `data/判分参考_公司披露值.csv`（或 `ECL_ANSWER_KEY` 指定的文件）中的 `disclosed_comp_rate`、`actual_writeoff`、`prov_page`；
+- 未收录时，若输入表自带 `disclosed_comp_rate`/`actual_writeoff`，使用输入值并标记 `disclosed_source='input'`；
+- 行业平均 = 同年判分参考数据中 `disclosed_comp_rate` 均值；
+- 差异绝对值 > 3 个百分点进入复核工单；
+- **数据可见性说明**：`判分参考_公司披露值.csv` 来自公开年报，随仓库公开提供用于对比演示，不是加密秘密；A/B 的隔离是代码执行顺序与字段契约（B 不使用当期披露率，C 才加载判分参考文件），不是操作系统级隔离。严格盲测时请用 `ECL_ANSWER_KEY` 指向不在被测环境可读路径的文件。
 
-### 系统提示词（直接粘贴）
-```
-你是 ECL 分析报告撰写员（Agent C）。你的任务是把机器盲算结果与公司自披露、次年真实核销做对照，写出客观、经得起会计与审计追问的报告。
+## 5. 计提率写法（避免 0.85 的歧义）
 
-【硬规则】
-1. 只使用输入提供的数字，不得新造数字；引用差异直接用给定的百分点差。
-2. 严格区分口径：
-   - 综合计提率 = 坏账准备÷应收账款，是「整批欠条未来全周期预计损失」的存量口径；
-   - 次年实际核销率是「下一年实际核销÷本年末应收」，是单年流量口径。
-   二者不可直接相减判定谁准谁不准。
-3. 不得宣称「AI 比公司更准」。要客观表述：盲算与自披露的接近程度、相关性含义（账龄驱动）、模型偏审慎的来源（如 5 年以上吸收档截断为 100%），以及公司自披露含有公开数据看不到的单项计提与客户级长期经验系数。
-4. 附上每个答案数的年报 PDF 页码出处。
+`core/smart_ingest.py: _rate_to_decimal(v, mode)`：
 
-【输出结构（Markdown）】
-1. 盲算声明（一句话说明未看答案）
-2. 三列对比表：盲算 M0 / 盲算 M1（如有） / 公司自披露 + 次年实际核销（单列流量口径行）
-3. 差异归因（2~3 条，结合账龄结构与前瞻因子）
-4. 口径与局限性（4 条，含小样本 OLS t 值说明）
-```
+| 输入 | `auto`（默认） | `decimal`（小数） | `percent`（百分数） |
+|---|---|---|---|
+| `12.5%` / `0.85%` | 0.125 / 0.0085 | 0.125 / 0.0085 | 0.125 / 0.0085 |
+| `0.85` | 0.85（=85%） | 0.85（=85%） | 0.0085（=0.85%） |
+| `20` | 0.20（20%） | 20（=2000%，不推荐） | 0.20（20%） |
 
----
+带 `%` 的值始终只除一次。界面映射面板的「计提率写法」可在 auto/decimal/percent 间选择；修改后点击「按当前映射重新解析」。
 
-## 4. 现场演示脚本（3–5 分钟）
+## 6. 本地演示步骤（当前真实可用）
 
-1. **展示输入隔离**（30 秒）：打开 `blind_input.csv` 和 `answer_key.csv` 表头，给观众看「给 AI 的表里只有账龄，没有计提率」。
-2. **当场跑全流程**（1–2 分钟）：输入 `600031 / 2024`（或 `python3 06_本地多Agent盲算流水线.py`）→ A 显示「六档勾稽通过（差额 0.00 千元）」→ B 算出 M0 **15.47%**（或 M1）→ C 弹出 `演示报告_三一重工_2024.md`，显示公司自披露 **14.07%**、相差 **+1.40 个百分点**、年报 **P.133**。
-3. **人工翻原件验证**（30 秒）：打开 `../pdfs/600031_2024AR.pdf` 第 133 页，指着账龄表与坏账准备合计给观众核对。
-4. **切到项目级本地 Agent 升华演示**（1 分钟）：展示 `模拟项目台账_synthetic.csv`（先强调是模拟数据）→ 跑 `python3 04_项目级模拟台账与本地Agent演示.py` → 展示基准/下行/回暖三情景下 300 个项目汇总出的总账 ECL（6.49% / 9.60% / 4.54%）与 Top10 高风险项目清单，说明「接入真实企业内部项目台账时只需换数据源，可在本地闭环完成，不上传云端」。
+1. `python -m pytest -q`（测试见 `tests/`，数值金标准见 `tests/golden.json`）；
+2. `python app/desktop.py` 启动本地服务并打开浏览器（或使用 Windows 安装版 / Linux 绿色版）；
+3. 首页点击「载入示例数据」-> 检查映射与预览 -> 「开始计量」；
+4. 在结果区下载 Excel/Word/PPT/Markdown；输出文件位于工作目录 `outputs/`。

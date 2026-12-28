@@ -28,7 +28,7 @@ from email.policy import default as email_default
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = '2.0.3'
+APP_VERSION = '2.1.0'
 IS_WIN = platform.system() == 'Windows'
 IS_MAC = platform.system() == 'Darwin'
 
@@ -141,6 +141,27 @@ def load_settings() -> dict:
     return settings
 
 
+def _url_origin(url: str) -> tuple[str, str, int | None]:
+    try:
+        u = urllib.parse.urlsplit((url or '').strip())
+        port = u.port
+        if port is None:
+            port = 443 if u.scheme.lower() == 'https' else 80 if u.scheme.lower() == 'http' else None
+        return (u.scheme.lower(), (u.hostname or '').lower(), port)
+    except Exception:  # noqa: BLE001
+        return ('', '', None)
+
+
+def public_settings(settings: dict | None = None) -> dict:
+    """返回可给前端/接口看的设置：绝不回传 API Key 明文，只给是否已配置。"""
+    s = load_settings() if settings is None else settings
+    return {
+        'ai_base_url': s.get('ai_base_url', ''),
+        'ai_model': s.get('ai_model', ''),
+        'ai_api_key_set': bool((s.get('ai_api_key') or '').strip()),
+    }
+
+
 def save_settings(settings: dict):
     clean = {k: str(settings.get(k) or '') for k in DEFAULT_SETTINGS}
     CONFIG_FILE.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -193,6 +214,7 @@ def ingest_to_payload(job_id: str, res: dict) -> dict:
         'sheet': mapping.get('sheet'),
         'header_row': mapping.get('header_row'),
         'unit': mapping.get('unit'),
+        'rate_unit': mapping.get('rate_unit') or 'auto',
         'default_year': mapping.get('default_year'),
         'columns': mapping.get('columns') or {},
         'source': mapping.get('source'),
@@ -278,7 +300,7 @@ def run_job_worker(job: dict, q: 'queue.Queue'):
             unknown = [c for c in input_codes if c and c not in known and not c.startswith('ROW')]
             if unknown:
                 shown = '、'.join(unknown[:5]) + (' 等' if len(unknown) > 5 else '')
-                warnings.append(f'{len(unknown)} 家公司（{shown}）不在预置历史账龄库中：如输入包含该公司多年数据，将使用其自身迁徙率；否则按行业同档中位数回退。披露对比仅在表内提供披露率列或判分答案库收录时显示')
+                warnings.append(f'{len(unknown)} 家公司（{shown}）不在预置历史账龄库中：如输入包含该公司多年数据，将使用其自身迁徙率；否则按行业同档中位数回退。披露对比仅在表内提供披露率列或判分参考库收录时显示')
         except Exception:  # noqa: BLE001
             pass
         meta = {
@@ -376,13 +398,27 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:  # noqa: BLE001
             return {}
 
+    def _host_ok(self) -> bool:
+        """只接受本机 Host，防止 DNS rebinding 用外部域名指向 127.0.0.1。"""
+        host = self.headers.get('Host', '')
+        try:
+            name = urllib.parse.urlsplit('//' + host).hostname
+        except Exception:  # noqa: BLE001
+            return False
+        return name in ('127.0.0.1', 'localhost', '::1')
+
     def _origin_ok(self) -> bool:
-        """防 DNS rebinding / 跨站表单静默提交：有 Origin 时必须是本机来源。"""
+        """防跨站表单静默提交：有 Origin 时必须是本机来源。"""
+        if not self._host_ok():
+            return False
         origin = self.headers.get('Origin', '')
         if origin:
             try:
                 o = urllib.parse.urlparse(origin)
-                if o.hostname not in ('127.0.0.1', 'localhost', '::1', self.headers.get('Host', '').split(':')[0]):
+                if o.hostname not in ('127.0.0.1', 'localhost', '::1'):
+                    return False
+                host = (self.headers.get('Host', '') or '').strip().lower()
+                if o.netloc.lower() != host:
                     return False
             except Exception:  # noqa: BLE001
                 return False
@@ -409,6 +445,8 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
         try:
+            if not self._origin_ok():
+                return self._json({'ok': False, 'error': '仅允许本机界面访问'}, 403)
             if path in ('/', '/index.html'):
                 return self._serve_file(WEB_DIR / 'index.html')
             if path.startswith('/static/'):
@@ -426,7 +464,7 @@ class Handler(BaseHTTPRequestHandler):
                     'has_sample': (DATA_DIR / '输入模板.xlsx').exists(),
                 })
             if path == '/api/settings':
-                return self._json({'ok': True, 'settings': load_settings()})
+                return self._json({'ok': True, 'settings': public_settings()})
             if path == '/api/history':
                 return self._json({'ok': True, 'history': load_history()})
             if path == '/api/download':
@@ -471,18 +509,43 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/settings':
                 body = self._read_json_body()
                 cur = load_settings()
-                for k in DEFAULT_SETTINGS:
+                new_base = cur['ai_base_url']
+                if 'ai_base_url' in body and isinstance(body['ai_base_url'], str):
+                    new_base = body['ai_base_url'].strip()
+                clear_key = body.get('clear_ai_api_key') is True
+                key_in = body.get('ai_api_key', '').strip() if isinstance(body.get('ai_api_key'), str) else ''
+                # 更换接口地址的主机/协议/端口时，禁止把旧 Key 静默带到新地址；清空 Base URL 视为关闭 AI 接口
+                if (new_base and not clear_key and not key_in
+                        and _url_origin(cur['ai_base_url']) != _url_origin(new_base)
+                        and (cur.get('ai_api_key') or '').strip()):
+                    return self._json({'ok': False, 'error': '更换 Base URL 主机后请重新填写 API Key（原 Key 不会转发到新地址），或勾选清除已保存 Key'})
+                for k in ('ai_base_url', 'ai_model'):
                     if k in body and isinstance(body[k], str):
                         cur[k] = body[k].strip()
+                if key_in:
+                    cur['ai_api_key'] = key_in
+                elif clear_key:
+                    cur['ai_api_key'] = '' 
                 save_settings(cur)
-                return self._json({'ok': True, 'settings': cur})
+                return self._json({'ok': True, 'settings': public_settings(cur)})
             if path == '/api/settings/test':
                 body = self._read_json_body()
                 cur = load_settings()
-                for k in DEFAULT_SETTINGS:
-                    if k in body and isinstance(body[k], str) and body[k].strip() != '':
-                        cur[k] = body[k].strip()
-                ok, msg = smart_ingest.test_ai(cur)
+                new_base = cur['ai_base_url']
+                if 'ai_base_url' in body and isinstance(body['ai_base_url'], str) and body['ai_base_url'].strip():
+                    new_base = body['ai_base_url'].strip()
+                key_in = body.get('ai_api_key', '').strip() if isinstance(body.get('ai_api_key'), str) else ''
+                if not new_base:
+                    return self._json({'ok': False, 'message': '请先填写 Base URL'})
+                if not key_in and (cur.get('ai_api_key') or '').strip() and _url_origin(cur['ai_base_url']) != _url_origin(new_base):
+                    return self._json({'ok': False, 'message': '更换接口主机时请重新输入对应的 API Key；原 Key 不会发往新地址'})
+                tmp = dict(cur)
+                tmp['ai_base_url'] = new_base
+                if 'ai_model' in body and isinstance(body['ai_model'], str) and body['ai_model'].strip():
+                    tmp['ai_model'] = body['ai_model'].strip()
+                if key_in:
+                    tmp['ai_api_key'] = key_in
+                ok, msg = smart_ingest.test_ai(tmp)
                 return self._json({'ok': ok, 'message': msg})
             if path == '/api/open-folder':
                 _open_folder(OUT_DIR)

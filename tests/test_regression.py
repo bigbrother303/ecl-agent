@@ -1,20 +1,33 @@
-"""与老版本（ECL-Agent 可交付包 v1.0）的严格数值回归。
+"""数值回归：与金标准（tests/golden.json）逐字段一致。
 
-回归口径：
-- 输入模板.xlsx（4 行）逐字段、逐结果完全一致；
-- 历史账龄库.csv 的 163 个数字年份行（151 有效 + 12 错误）逐字段、逐错误完全一致；
-- 严禁改变盲算 M0/M1、前瞻因子、判卷差值等任何公式。
+说明：
+- M0、迁徙率、历史均值、披露对比等字段与老版本逐字段一致（legacy_m0_results_sha256 校验）；
+- 前瞻因子按“统计显著”规则修复后：不显著时 forward_factor=1.0、M1=M0，
+  因此含 M1 的整行哈希较老版本发生变化，金标准已按修复后的口径更新。
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import shutil
 from pathlib import Path
 
 import pandas as pd
 
-from conftest import GOLDEN, ROOT, hash_errors, hash_results
+from conftest import GOLDEN, ROOT, canon, hash_errors, hash_results
 
 from core import pipeline
+
+LEGACY_KEYS = ['code', 'name', 'year', 'mode', 'ar_total', 'm', 'h', 'm0_rate',
+               'hist_mean_rate', 'disclosed_rate', 'disclosed_page', 'actual_writeoff',
+               'industry_avg_rate', 'diff_m0_vs_disclosed_pp', 'diff_histmean_vs_disclosed_pp',
+               'diff_m0_vs_histmean_pp', 'diff_m0_vs_industry_pp']
+
+
+def _hash_legacy_m0(results: list[dict]) -> str:
+    rows = [{k: canon(r.get(k)) for k in LEGACY_KEYS} for r in results]
+    raw = json.dumps(rows, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()
 
 
 def _run(xlsx: Path, out: Path) -> dict:
@@ -30,7 +43,9 @@ def test_template_regression_identical(tmp_path, sample_template_copy):
     assert r['n_valid'] == g['n_valid']
     assert len(r['results']) == g['n_results']
     assert len(r['errors']) == g['n_errors']
-    assert hash_results(r['results']) == g['results_sha256'], '模板盲算结果与老版本不一致'
+    assert g.get('legacy_m0_equal') is True
+    assert hash_results(r['results']) == g['results_sha256'], '模板盲算结果与金标准不一致'
+    assert _hash_legacy_m0(r['results']) == g['legacy_m0_results_sha256'], '模板 M0 等字段应与老版本一致'
     assert hash_errors(r['errors']) == g['errors_sha256']
 
 
@@ -41,8 +56,9 @@ def test_history_numeric_rows_regression_identical(tmp_path, history_numeric_xls
     assert r['n_valid'] == g['n_valid']
     assert len(r['results']) == g['n_results']
     assert len(r['errors']) == g['n_errors']
-    assert hash_results(r['results']) == g['results_sha256'], '151 行历史回归与老版本不一致'
+    assert hash_results(r['results']) == g['results_sha256'], '151 行历史回归与金标准不一致'
     assert hash_errors(r['errors']) == g['errors_sha256'], '错误清单与老版本不一致'
+    assert _hash_legacy_m0(r['results']) == g['legacy_m0_results_sha256'], '151 行 M0 等字段应与老版本一致'
 
 
 def test_no_lookahead_2021_industry_baseline_legacy_zero(history_numeric_xlsx, tmp_path):
@@ -81,6 +97,7 @@ def test_pipeline_emits_stage_events_in_order(sample_template_copy, tmp_path):
     for x in b_done['results']:
         assert 'disclosed_rate' not in x
         assert 'actual_writeoff' not in x
+        assert 'disclosed_comp_rate' not in x
     c_done = [e for e in events if (e.get('stage'), e.get('status')) == ('C', 'done')][0]
     assert len(c_done['results']) == 4
     assert r['n_valid'] == 4
@@ -93,11 +110,11 @@ def test_2026h1_full_history_runs(tmp_path, history_all_xlsx):
     assert r['n_valid'] == 183
     assert len(r['results']) == 183
     assert len(r['errors']) == 15
-    # 新增的 2026H1 和原来错误的 2024H1 等半年报行
+    # 2026H1 等半年报行（与当前金标准对比；老版本 M0 另由 legacy 哈希校验）
     years = {x['year'] for x in r['results']}
     assert '2026H1' in years
     assert '2024H1' not in years
-    # 数字年份的结果与旧版 151 行完全一致（不受半年报行混入影响：半年报只在 T=2026 使用数字迁徙对）
+    # 数字年份结果与当前金标准的 151 行一致（legacy M0 由专门哈希另行校验）
     old_rows = [x for x in r['results'] if x['year'].isdigit()]
     assert hash_results(old_rows) == GOLDEN['history_numeric']['results_sha256']
     # 2026H1 盲算有合理值

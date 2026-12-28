@@ -151,3 +151,93 @@ def test_pipeline_does_not_modify_repo_data(sample_template_copy, tmp_path):
     pipeline.run_pipeline(sample_template_copy, out_dir=tmp_path / 'out', base=ROOT)
     after = {p.name: p.stat().st_mtime_ns for p in (ROOT / 'data').iterdir()}
     assert before == after
+
+
+def test_forward_factor_significance_gate_on_real_data(sample_template_copy, tmp_path):
+    r = pipeline.run_pipeline(sample_template_copy, out_dir=tmp_path / 'out', base=ROOT)
+    for x in r['results']:
+        if x['year'] in ('2024', '2025'):
+            # 实际数据 |t|=0.33/0.86，远小于临界值 12.7/4.3 -> 必须回退 1.0
+            assert x['forward_factor'] == 1.0
+            assert x['forward_significant'] is False
+            assert x['m1_rate'] == pytest.approx(x['m0_rate'])
+        else:
+            assert x['forward_factor'] == 1.0
+
+
+def test_forward_factor_allows_significant_synthetic_ols():
+    # 2021..2035 共 14 个年度对，Z 与损失率严格同向 -> t 很大，应启用前瞻因子
+    macro_rows = []
+    labels_rows = []
+    zs = {}
+    for year in range(2021, 2036):
+        z = -3.0 + (year - 2021) * (6.0 / 14.0)
+        zs[year] = z
+        # pmi=50 -> Z = exc_yoy/100
+        macro_rows.append({'period': str(year), '挖掘机销量同比_pct': z * 100.0, 'pmi_期末月': 50.0})
+        labels_rows.append({'code': 'SYN', 'year': str(year), 'ar_total': 1000.0, 'actual_writeoff': 0.0})
+    for s in range(2021, 2035):
+        # y_s = w_{s+1}/ar_s = 0.10 + 0.02 * Z_s
+        labels_rows[[r['year'] for r in labels_rows].index(str(s + 1))]['actual_writeoff'] = 1000.0 * (0.10 + 0.02 * zs[s])
+    labels_rows[0]['actual_writeoff'] = 1000.0 * 0.10
+    macro = pd.DataFrame(macro_rows)
+    labels = pd.DataFrame(labels_rows)
+    ff = pipeline._forward_factor(labels, macro, 2035)
+    assert ff['reg_done'] is True
+    assert ff['significant'] is True
+    assert ff['n_years'] == 14
+    assert 0.5 <= ff['forward_factor'] <= 2.0
+    assert ff['forward_factor'] != 1.0
+
+
+def test_large_table_cache_performance(sample_template_copy):
+    import time
+    hist = pipeline.load_history(ROOT)
+    labels = pipeline.load_labels(ROOT)
+    macro = pipeline.load_macro(ROOT)
+    df = pipeline.load_input(sample_template_copy)
+    rows = pd.concat([df] * 500, ignore_index=True)  # 2000 行，改造成不同公司代码/年份
+    rows['code'] = [f'9{i:05d}' for i in range(len(rows))]
+    t0 = time.perf_counter()
+    out = pipeline.agent_b_compute(rows, hist, labels, macro)
+    dt = time.perf_counter() - t0
+    assert len(out) == 2000
+    assert dt < 5.0, f'2000 行盲算耗时 {dt:.2f}s，缓存未生效'
+
+
+def test_appended_earlier_year_uses_firm_migration_order_independent(tmp_path):
+    """回归 reviewer finding：上传早于历史库的年份会追加到末尾，不能因排序假设丢掉公司自身迁徙率。"""
+    rows = [
+        ['股票代码', '公司名称', '年份', '应收账款合计', '1年以内', '1-2年', '2-3年', '3-4年', '4-5年', '5年以上'],
+        ['001226', '拓山重工', 2021, 1000, 600, 200, 100, 50, 30, 20],
+        ['001226', '拓山重工', 2022, 1000, 600, 300, 50, 30, 10, 10],
+    ]
+    p = save_xlsx(tmp_path / 'early.xlsx', rows)
+    r = pipeline.run_pipeline(p, out_dir=tmp_path / 'out', base=ROOT)
+    x22 = [x for x in r['results'] if x['year'] == '2022'][0]
+    # 2021->2022: 1年以内 600 -> 1-2年 300，自身迁徙率第一档 = 0.5
+    assert x22['m'][0] == pytest.approx(0.5, abs=1e-6)
+
+
+def test_answer_key_env_override_and_b_output_isolation(tmp_path, monkeypatch, sample_template_copy):
+    # ECL_ANSWER_KEY 指向仓库外文件，C 阶段应使用该文件
+    ak = pd.DataFrame([
+        {'code': '000157', 'name': '中联重科', 'year': '2024', 'disclosed_comp_rate': 0.42,
+         'actual_writeoff': 111.0, 'prov_page': 1},
+    ])
+    ak_path = tmp_path / 'outside_answers.csv'
+    ak.to_csv(ak_path, index=False)
+    monkeypatch.setenv('ECL_ANSWER_KEY', str(ak_path))
+    df = pipeline.load_answer_key(ROOT)
+    assert len(df) == 1 and abs(float(df.iloc[0]['disclosed_comp_rate']) - 0.42) < 1e-9
+    r = pipeline.run_pipeline(sample_template_copy, out_dir=tmp_path / 'out', base=ROOT)
+    x = [x for x in r['results'] if x['code'] == '000157' and x['year'] == '2024'][0]
+    assert x['disclosed_rate'] == pytest.approx(0.42)
+    assert x['actual_writeoff'] == pytest.approx(111.0)
+    # B 输出不含披露字段
+    events = []
+    pipeline.run_pipeline(sample_template_copy, out_dir=tmp_path / 'out2', base=ROOT,
+                          progress=lambda ev: events.append(ev))
+    b_done = [e for e in events if e.get('stage') == 'B' and e.get('status') == 'done'][0]
+    for br in b_done['results']:
+        assert 'disclosed_rate' not in br and 'actual_writeoff' not in br

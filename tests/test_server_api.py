@@ -26,7 +26,8 @@ def test_meta_settings_history_initial(api_server):
     assert meta['has_sample'] is True
     code, st = http_json(base + '/api/settings')
     assert code == 200 and st['ok'] is True
-    assert st['settings']['ai_api_key'] == ''
+    assert 'ai_api_key' not in st['settings']
+    assert st['settings']['ai_api_key_set'] is False
     code, hist = http_json(base + '/api/history')
     assert code == 200 and hist['ok'] is True and hist['history'] == []
 
@@ -42,6 +43,7 @@ def test_upload_sample_run_sse_downloads_history(api_server, sample_template_cop
     assert payload['info']['n_rows'] == 4
     assert len(payload['preview']) == 4
     assert len(payload['fields']) >= 10
+    assert payload['mapping']['rate_unit'] == 'auto'
     assert 'unit_guessed' in payload['mapping']
     job_id = payload['job_id']
 
@@ -175,25 +177,48 @@ def test_sse_error_paths(api_server, sample_template_copy):
     assert j['ok'] is False and '不完整' in j['error']
 
 
-def test_settings_save_test_and_no_secret_in_files(api_server):
+def test_settings_key_never_echoed_and_clearable(api_server):
     base = api_server['base']
+    secret = 'unit-test-secret-key'
     code, res = http_json(base + '/api/settings', {
-        'ai_base_url': 'http://127.0.0.1:9/v1', 'ai_api_key': 'test-key-not-real', 'ai_model': 'mock-model',
+        'ai_base_url': 'http://127.0.0.1:9/v1', 'ai_api_key': secret, 'ai_model': 'mock-model',
     })
     assert code == 200 and res['ok'] is True
-    assert res['settings']['ai_api_key'] == 'test-key-not-real'
+    assert 'ai_api_key' not in res['settings']
+    assert res['settings']['ai_api_key_set'] is True
+    assert secret not in json.dumps(res, ensure_ascii=False)
     cfg = api_server['config']
-    assert cfg.exists()
-    assert 'test-key-not-real' in cfg.read_text(encoding='utf-8')
-    # 配置只写到临时工作目录，不写仓库
-    assert not (ROOT / 'ecl_agent_config.json').exists() or True
+    assert cfg.exists() and secret in cfg.read_text(encoding='utf-8')
+    assert cfg.stat().st_mode & 0o777 == 0o600
+    # GET 也绝不能回显明文 Key
+    code, got = http_json(base + '/api/settings')
+    assert got['settings']['ai_api_key_set'] is True
+    assert 'ai_api_key' not in got['settings']
+    assert secret not in json.dumps(got, ensure_ascii=False)
+    # 再保存 base/model（不带 key）时保留已存 Key
+    code, res2 = http_json(base + '/api/settings', {'ai_base_url': 'http://127.0.0.1:9/v1', 'ai_model': 'mock-model-2'})
+    assert res2['settings']['ai_api_key_set'] is True
+    assert secret in cfg.read_text(encoding='utf-8')
+    # 测试连接接口也不回显 Key；不可用地址返回可读错误
     code, t = http_json(base + '/api/settings/test', {'ai_base_url': 'http://127.0.0.1:9/v1'})
-    assert code == 200
-    assert t['ok'] is False
+    assert code == 200 and t['ok'] is False
+    assert secret not in json.dumps(t, ensure_ascii=False)
     assert 'HTTP' in t['message'] or '无法连接' in t['message'] or '调用' in t['message'] or '失败' in t['message']
-    # 清空 key 后 fallback 规则模式仍能工作
-    code, res2 = http_json(base + '/api/settings', {'ai_api_key': ''})
-    assert res2['settings']['ai_api_key'] == ''
+    # 显式清除 Key
+    code, res3 = http_json(base + '/api/settings', {'clear_ai_api_key': True})
+    assert res3['settings']['ai_api_key_set'] is False
+    assert secret not in cfg.read_text(encoding='utf-8')
+
+def test_host_header_dns_rebinding_rejected(api_server):
+    base = api_server['base']
+    # 伪造 Host 头（DNS rebinding 域名）对 GET 与 POST 都应拒绝
+    code, body, _ = http_request(base + '/api/settings', headers={'Host': 'evil.example.com'})
+    assert code == 403
+    code, body, _ = http_request(base + '/api/settings', data=b'{}', headers={'Host': 'evil.example.com', 'Content-Type': 'application/json'}, method='POST')
+    assert code == 403
+    # 伪造 Host 且 Origin 与 Host 相同（旧逻辑会放行）也必须拒绝
+    code, body, _ = http_request(base + '/api/settings', data=b'{}', headers={'Host': 'evil.example.com', 'Origin': 'http://evil.example.com', 'Content-Type': 'application/json'}, method='POST')
+    assert code == 403
 
 
 def test_cross_origin_post_rejected(api_server, sample_template_copy):
@@ -262,3 +287,76 @@ def test_unknown_company_warning_in_result_meta(api_server, tmp_path):
     assert any('不在预置历史账龄库中' in w for w in warnings)
     # 输出产物仍生成
     assert fin['outputs']['excel']
+
+
+def test_remap_rate_unit_percent_and_disclosure(api_server, tmp_path):
+    base = api_server['base']
+    rows = [
+        ['股票代码', '公司名称', '年份', '应收账款合计', '1年以内', '1-2年', '2-3年', '3-4年', '4-5年', '5年以上', '公司披露计提率'],
+        ['688999', '测试公司', 2024, 1000, 600, 200, 100, 50, 30, 20, 0.85],
+    ]
+    p = save_xlsx(tmp_path / 'rate.xlsx', rows)
+    code, payload = _upload(base, p)
+    assert payload['ok'] is True
+    # 默认 auto：0.85 视为小数 = 85%
+    assert abs(payload['preview'][0]['disclosed_comp_rate'] - 0.85) < 1e-9
+    mapping = payload['mapping']
+    mapping['rate_unit'] = 'percent'
+    code, rem = http_json(base + '/api/remap', {'job_id': payload['job_id'], 'mapping': mapping})
+    assert code == 200 and rem['ok'] is True
+    assert rem['mapping']['rate_unit'] == 'percent'
+    # percent 模式：0.85 视为 0.85% = 0.0085
+    assert abs(rem['preview'][0]['disclosed_comp_rate'] - 0.0085) < 1e-9
+    events = collect_sse(f"{base}/api/run/stream?job={rem['job_id']}")
+    fin = events[-1]['result']
+    assert fin['results'][0]['disclosed_rate'] == pytest.approx(0.0085)
+    assert fin['results'][0]['disclosed_source'] == 'input'
+
+def test_api_key_not_carried_to_new_endpoint_or_other_origin(api_server):
+    base = api_server['base']
+    url_a = 'http://127.0.0.1:8081/v1'
+    url_b = 'http://127.0.0.1:9999/v1'
+    code, res = http_json(base + '/api/settings', {'ai_base_url': url_a, 'ai_api_key': 'secret-a', 'ai_model': 'm'})
+    assert res['ok'] is True and 'ai_api_key' not in res['settings']
+    # 换主机的保存请求：没有新 Key 必须拒绝，且不能保存新地址
+    code, bad = http_json(base + '/api/settings', {'ai_base_url': url_b, 'ai_model': 'm'})
+    assert bad['ok'] is False and '重新填写' in bad['error']
+    cfg = api_server['config'].read_text(encoding='utf-8')
+    assert url_a in cfg and 'secret-a' in cfg and url_b not in cfg
+    # 换主机的测试连接：不能把旧 Key 发往新主机
+    code, t = http_json(base + '/api/settings/test', {'ai_base_url': url_b, 'ai_model': 'm'})
+    assert t['ok'] is False and '重新输入' in t['message']
+    # 显式提供新 Key 才允许切换
+    code, ok = http_json(base + '/api/settings', {'ai_base_url': url_b, 'ai_api_key': 'secret-b', 'ai_model': 'm'})
+    assert ok['ok'] is True and ok['settings']['ai_api_key_set'] is True
+    cfg2 = api_server['config'].read_text(encoding='utf-8')
+    assert url_b in cfg2 and 'secret-b' in cfg2 and 'secret-a' not in cfg2
+    # 同主机/端口不同路径不算换主机（保留 Key）
+    code, ok2 = http_json(base + '/api/settings', {'ai_base_url': url_b + '/v2', 'ai_model': 'm'})
+    assert ok2['ok'] is True and 'secret-b' in api_server['config'].read_text(encoding='utf-8')
+
+def test_origin_port_mismatch_rejected(api_server):
+    base = api_server['base']
+    code, body, _ = http_request(base + '/api/upload', data=b'', headers={'Origin': 'http://127.0.0.1:9999', 'Content-Type': 'application/json'}, method='POST')
+    # 即使 Host 是本机，Origin 端口与 Host 不一致也拒绝（403）
+    assert code == 403
+
+
+def test_get_cross_site_fetch_rejected(api_server):
+    base = api_server['base']
+    code, _, _ = http_request(base + '/api/settings', headers={'Sec-Fetch-Site': 'cross-site'})
+    assert code == 403
+    code, _, _ = http_request(base + '/api/history', headers={'Sec-Fetch-Site': 'cross-site'})
+    assert code == 403
+
+def test_empty_base_disables_ai_and_key_precedence(api_server):
+    base = api_server['base']
+    code, res = http_json(base + '/api/settings', {'ai_base_url': 'http://127.0.0.1:8081/v1', 'ai_api_key': 'secret-x', 'ai_model': 'm'})
+    assert res['ok'] is True and res['settings']['ai_api_key_set'] is True
+    # 清空 Base URL 允许关闭 AI（不被“换主机”规则挡住）
+    code, off = http_json(base + '/api/settings', {'ai_base_url': ''})
+    assert off['ok'] is True and off['settings']['ai_base_url'] == ''
+    # 同时传 clear 和新 key 时，以新 key 为准
+    code, res2 = http_json(base + '/api/settings', {'ai_base_url': 'http://127.0.0.1:8081/v1', 'clear_ai_api_key': True, 'ai_api_key': 'secret-new', 'ai_model': 'm'})
+    assert res2['ok'] is True and res2['settings']['ai_api_key_set'] is True
+    assert 'secret-new' in api_server['config'].read_text(encoding='utf-8')

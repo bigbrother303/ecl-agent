@@ -4,11 +4,13 @@
 设计原则：
 - 数值计算全部在本文件（纯 Python / pandas 读取 + ecl_core_std 标准库计算），
   LLM 只负责“读懂任意 Excel 的表头与口径”，不参与任何数值计算；
-- Agent A/B 不读取 answer_key，仅 C 阶段读取；
+- Agent A/B 不读取判分参考数据，仅 C 阶段读取；
 - 所有函数与原版保持兼容，新增的 progress 回调仅用于界面实时展示，不影响计算结果。
 """
 from __future__ import annotations
 
+import math
+import os
 import re
 import sys
 from datetime import datetime
@@ -154,7 +156,10 @@ def load_labels(base: Path = BASE) -> pd.DataFrame:
 
 
 def load_answer_key(base: Path = BASE) -> pd.DataFrame:
-    df = pd.read_csv(base / 'data' / '判分答案_勿给AB看.csv', encoding='utf-8-sig')
+    """判分参考数据（公司自披露值）。可用环境变量 ECL_ANSWER_KEY 指向仓库外文件。"""
+    override = os.environ.get('ECL_ANSWER_KEY', '').strip()
+    path = Path(override) if override else base / 'data' / '判分参考_公司披露值.csv'
+    df = pd.read_csv(path, encoding='utf-8-sig')
     return _normalize_df(df)
 
 
@@ -212,48 +217,73 @@ def agent_a_validate(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dict]]:
     return pd.DataFrame(ok_rows), errors
 
 
-def _industry_roll_rates(hist: pd.DataFrame, T: int) -> list[float]:
-    """全样本 t→t+1（t+1 ≤ T）六档迁徙率的行业各档中位数（严格不使用 T 之后的未来数据）。"""
-    by_key = {(r['code'], str(r['year'])): r for _, r in hist.iterrows()}
-    per_j = [[] for _ in range(5)]
-    for code, year in list(by_key.keys()):
+def _pair_roll_rates(r1, r2) -> list[float | None] | None:
+    """一对相邻年度账龄行的五档迁徙率；任一行非六档齐全时返回 None。"""
+    if not (_six_complete(r1) and _six_complete(r2)):
+        return None
+    v1 = [r1[c] for c in AGE_COLS]
+    v2 = [r2[c] for c in AGE_COLS]
+    out = []
+    for j in range(5):
+        out.append(min(1.0, max(0.0, v2[j + 1] / v1[j])) if v1[j] > 0 else None)
+    return out
+
+
+def _hist_pair_index(hist: pd.DataFrame):
+    """一次性建立按代码/年份索引和相邻年度迁徙率对，避免逐行重建全量历史。"""
+    by_key = {}
+    for _, r in hist.iterrows():
+        by_key[(str(r['code']), str(r['year']))] = r
+    ind_pairs = []  # (年度 yi, 5 档迁徙率)，原口径：yi+1 <= T 可用
+    firm_pairs: dict[str, list[tuple[int, list[float | None]]]] = {}
+    for (code, year), r1 in by_key.items():
         yi = _year_int(year)
         if yi is None:
             continue
+        r2 = by_key.get((code, str(yi + 1)))
+        if r2 is None:
+            continue
+        rates = _pair_roll_rates(r1, r2)
+        if rates is None:
+            continue
+        ind_pairs.append((yi, rates))
+        # 公司自身迁徙率原口径：y ∈ [2021, T-1]，且只看整数年份键
+        if year == str(yi) and yi >= 2021:
+            firm_pairs.setdefault(code, []).append((yi, rates))
+    return by_key, ind_pairs, firm_pairs
+
+
+def _industry_roll_rates_from(ind_pairs, T: int) -> list[float]:
+    per_j = [[] for _ in range(5)]
+    for yi, rates in ind_pairs:
         if yi + 1 > T:
             continue
-        r1 = by_key.get((code, str(year)))
-        r2 = by_key.get((code, str(yi + 1)))
-        if r1 is None or r2 is None:
-            continue
-        if not (_six_complete(r1) and _six_complete(r2)):
-            continue
-        v1 = [r1[c] for c in AGE_COLS]
-        v2 = [r2[c] for c in AGE_COLS]
-        for j in range(5):
-            if v1[j] > 0:
-                per_j[j].append(min(1.0, max(0.0, v2[j + 1] / v1[j])))
+        for j, v in enumerate(rates):
+            if v is not None:
+                per_j[j].append(v)
     return [median(x) if x else 0.0 for x in per_j]
 
 
-def _firm_roll_rates(hist: pd.DataFrame, code: str, T: int) -> list[float | None]:
-    by_key = {(r['code'], str(r['year'])): r for _, r in hist.iterrows()}
+def _firm_roll_rates_from(firm_pairs: dict, code: str, T: int) -> list[float | None]:
     per_j = [[] for _ in range(5)]
-    for y in range(2021, T):
-        if y + 1 > T:
+    for y, rates in firm_pairs.get(str(code), []):
+        if y >= T:
             continue
-        r1 = by_key.get((code, str(y)))
-        r2 = by_key.get((code, str(y + 1)))
-        if r1 is None or r2 is None:
-            continue
-        if not (_six_complete(r1) and _six_complete(r2)):
-            continue
-        v1 = [r1[c] for c in AGE_COLS]
-        v2 = [r2[c] for c in AGE_COLS]
-        for j in range(5):
-            if v1[j] > 0:
-                per_j[j].append(min(1.0, max(0.0, v2[j + 1] / v1[j])))
+        for j, v in enumerate(rates):
+            if v is not None:
+                per_j[j].append(v)
     return [median(x) if x else None for x in per_j]
+
+
+def _industry_roll_rates(hist: pd.DataFrame, T: int) -> list[float]:
+    """全样本 t→t+1（t+1 ≤ T）六档迁徙率的行业各档中位数（严格不使用 T 之后的未来数据）。"""
+    _, ind_pairs, _ = _hist_pair_index(hist)
+    return _industry_roll_rates_from(ind_pairs, T)
+
+
+def _firm_roll_rates(hist: pd.DataFrame, code: str, T: int) -> list[float | None]:
+    _, _, firm_pairs = _hist_pair_index(hist)
+    return _firm_roll_rates_from(firm_pairs, code, T)
 
 
 def _macro_Z(macro: pd.DataFrame, period: str) -> float | None:
@@ -268,8 +298,32 @@ def _macro_Z(macro: pd.DataFrame, period: str) -> float | None:
     return float(exc) / 100.0 + (float(pmi) - 50.0) / 10.0
 
 
+_T_CRIT_95 = {
+    1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306,
+    9: 2.262, 10: 2.228, 11: 2.201, 12: 2.179, 13: 2.160, 14: 2.145, 15: 2.131,
+    16: 2.120, 17: 2.110, 18: 2.101, 19: 2.093, 20: 2.086, 21: 2.080, 22: 2.074,
+    23: 2.069, 24: 2.064, 25: 2.060, 26: 2.056, 27: 2.052, 28: 2.048, 29: 2.045, 30: 2.042,
+    31: 2.040, 32: 2.037, 33: 2.035, 34: 2.032, 35: 2.030, 36: 2.028, 37: 2.026, 38: 2.024,
+    39: 2.023, 40: 2.021, 45: 2.014, 50: 2.009, 60: 2.000, 80: 1.990, 100: 1.984, 120: 1.980,
+}
+
+
+def _t_critical_95(df: int) -> float:
+    """双侧 5% t 临界值；超出表范围时取不低于真实临界值的保守值。"""
+    if df in _T_CRIT_95:
+        return _T_CRIT_95[df]
+    for k in sorted(_T_CRIT_95):
+        if k > df:
+            return _T_CRIT_95[k]
+    return 1.980
+
+
 def _forward_factor(labels: pd.DataFrame, macro: pd.DataFrame, T: int) -> dict:
-    """OLS 前瞻因子：训练对 (Z_s, w_{s+1}) 且 s+1 ≤ T；不足 3 个年度点回退 1.0。"""
+    """OLS 前瞻因子：训练对 (Z_s, w_{s+1}) 且 s+1 ≤ T。
+
+    样本年度对不足 3 个，或斜率 |t| 未超过双侧 5% 临界值（df=n-2）时，
+    前瞻因子回退 1.0；此时仍保留 beta/t/r2/n_years 供诊断展示。
+    """
     zs, ys = [], []
     for s in range(2021, T):
         if s + 1 > T:
@@ -288,26 +342,89 @@ def _forward_factor(labels: pd.DataFrame, macro: pd.DataFrame, T: int) -> dict:
         if len(sub) and sub['ar_total'].sum() > 0:
             past.append(sub['actual_writeoff'].sum() / sub['ar_total'].sum())
     ybar = sum(past) / len(past) if past else 1.0
+    def _fallback(reason: str, **extra):
+        out = {'beta': None, 't': None, 'r2': None, 'n_years': len(ys),
+               'forward_factor': 1.0, 'reg_done': False, 'significant': False,
+               'fallback_reason': reason}
+        out.update(extra)
+        return out
+
     if len(ys) < 3 or T not in {_year_int(k) for k in macro['period']}:
-        return {'beta': None, 't': None, 'r2': None, 'n_years': len(ys), 'forward_factor': 1.0, 'reg_done': False}
-    fit = ols(ys, [[1.0, z] for z in zs], ['截距', '行业景气指数Z'])
+        return _fallback('insufficient_years')
     Z_T = _macro_Z(macro, str(T))
     if Z_T is None:
-        return {'beta': None, 't': None, 'r2': None, 'n_years': len(ys), 'forward_factor': 1.0, 'reg_done': False}
+        return _fallback('missing_macro_current')
+    fit = ols(ys, [[1.0, z] for z in zs], ['截距', '行业景气指数Z'])
+    t_val = float(fit['t'][1]) if fit['t'][1] is not None else None
+    beta = float(fit['beta'][1])
+    r2 = float(fit['r2']) if fit['r2'] is not None else None
+    n = int(fit['n'])
+    df = n - 2
+    if t_val is None or not math.isfinite(t_val) or not math.isfinite(beta) or df < 1:
+        return _fallback('invalid_fit')
+    t_crit = _t_critical_95(df)
+    significant = abs(t_val) >= t_crit
+    base = {'beta': beta, 't': t_val, 'r2': r2, 'n_years': n, 'reg_done': True,
+            'significant': bool(significant), 't_critical': t_crit,
+            'fallback_reason': None if significant else 'not_significant'}
+    if not significant:
+        return {**base, 'forward_factor': 1.0}
     yhat = fit['beta'][0] + fit['beta'][1] * Z_T
     factor = min(2.0, max(0.5, yhat / ybar)) if ybar > 0 else 1.0
-    return {'beta': float(fit['beta'][1]), 't': float(fit['t'][1]), 'r2': float(fit['r2']),
-            'n_years': fit['n'], 'forward_factor': float(factor), 'reg_done': True}
+    if not math.isfinite(factor):
+        factor = 1.0
+        base['fallback_reason'] = 'invalid_factor'
+        base['significant'] = False
+    return {**base, 'forward_factor': float(factor)}
 
 
 def _compact_b(r: dict) -> dict:
     keys = ['code', 'name', 'year', 'mode', 'ar_total', 'm', 'h', 'm0_rate', 'm1_rate',
-            'forward_factor', 'beta', 't', 'r2', 'n_years', 'hist_mean_rate']
+            'forward_factor', 'forward_significant', 'forward_fallback', 'beta', 't', 'r2', 'n_years', 'hist_mean_rate']
     return {k: r.get(k) for k in keys}
 
 
 def agent_b_compute(rows: pd.DataFrame, hist: pd.DataFrame, labels: pd.DataFrame, macro: pd.DataFrame) -> list[dict]:
-    """Agent B：盲算 M0/M1（不读 answer_key）。"""
+    """Agent B：盲算 M0/M1（不读 answer_key）。
+
+    历史迁徙率、前瞻因子与历史均值均按公司/年份/年度缓存，避免每行重算全量历史。
+    """
+    _, ind_pairs, firm_pairs = _hist_pair_index(hist)
+    labels_by_key = {}
+    for _, lr in labels.iterrows():
+        labels_by_key.setdefault((str(lr['code']), str(lr['year'])), lr)
+    ind_cache: dict[int, list[float]] = {}
+    firm_cache: dict[tuple[str, int], list[float | None]] = {}
+    ff_cache: dict[int, dict] = {}
+    hist_mean_cache: dict[tuple[str, int], float | None] = {}
+
+    def get_ind(T: int):
+        if T not in ind_cache:
+            ind_cache[T] = _industry_roll_rates_from(ind_pairs, T)
+        return ind_cache[T]
+
+    def get_firm(code: str, T: int):
+        key = (str(code), T)
+        if key not in firm_cache:
+            firm_cache[key] = _firm_roll_rates_from(firm_pairs, code, T)
+        return firm_cache[key]
+
+    def get_ff(T: int):
+        if T not in ff_cache:
+            ff_cache[T] = _forward_factor(labels, macro, T)
+        return ff_cache[T]
+
+    def get_hist_mean(code: str, T: int):
+        key = (str(code), T)
+        if key not in hist_mean_cache:
+            hs = []
+            for y in range(2021, T + 1):
+                lr = labels_by_key.get((str(code), str(y)))
+                if lr is not None and pd.notna(lr['ar_total']) and lr['ar_total'] > 0 and pd.notna(lr['actual_writeoff']):
+                    hs.append(float(lr['actual_writeoff']) / float(lr['ar_total']))
+            hist_mean_cache[key] = sum(hs) / len(hs) if hs else None
+        return hist_mean_cache[key]
+
     out = []
     for _, row in rows.iterrows():
         code = row['code']
@@ -315,42 +432,34 @@ def agent_b_compute(rows: pd.DataFrame, hist: pd.DataFrame, labels: pd.DataFrame
         if T is None:
             continue
         ar = float(row['ar_total'])
+        firm = get_firm(code, T)
+        ind = get_ind(T)
         if _six_complete(row):
-            firm = _firm_roll_rates(hist, code, T)
-            ind = _industry_roll_rates(hist, T)
             m = [firm[j] if firm[j] is not None else ind[j] for j in range(5)]
             h = compute_loss_rates(m, 1.0)
             bals = [float(row[c]) for c in AGE_COLS]
             m0 = sum(b * x for b, x in zip(bals, h)) / ar
-            ff = _forward_factor(labels, macro, T)
-            m1 = m0 * ff['forward_factor']
             mode = '六档迁徙'
         elif pd.notna(row.get('age_3py_merged')):
             # 四档简化：1年以内→1-2→2-3→3年以上（吸收档 100%）
-            firm = _firm_roll_rates(hist, code, T)
-            ind = _industry_roll_rates(hist, T)
             m = [firm[j] if firm[j] is not None else ind[j] for j in range(3)]
             h3 = 1.0
             h = [m[0] * m[1] * m[2], m[1] * m[2], m[2], h3]
             bals = [float(row['age_1y']), float(row['age_1_2y']), float(row['age_2_3y']), float(row['age_3py_merged'])]
             m0 = sum(b * x for b, x in zip(bals, h)) / ar
-            ff = _forward_factor(labels, macro, T)
-            m1 = m0 * ff['forward_factor']
             mode = '四档简化迁徙'
         else:
             continue
-        # 历史均值基准：该公司截至 T 年末的历史平均核销率
-        hs = []
-        for y in range(2021, T + 1):
-            r = labels[(labels['code'] == code) & (labels['year'].astype(str) == str(y))]
-            if len(r) and r.iloc[0]['ar_total'] > 0 and pd.notna(r.iloc[0]['actual_writeoff']):
-                hs.append(float(r.iloc[0]['actual_writeoff']) / float(r.iloc[0]['ar_total']))
-        hist_mean = sum(hs) / len(hs) if hs else None
+        ff = get_ff(T)
+        m1 = m0 * ff['forward_factor']
+        hist_mean = get_hist_mean(code, T)
         out.append({
             'code': code, 'name': row.get('name', code), 'year': str(row['year']), 'mode': mode,
             'ar_total': ar,
             'm': [round(x, 6) for x in m], 'h': [round(x, 6) for x in h],
             'm0_rate': m0, 'm1_rate': m1, 'forward_factor': ff['forward_factor'],
+            'forward_significant': bool(ff.get('significant', False)),
+            'forward_fallback': ff.get('fallback_reason'),
             'beta': ff['beta'], 't': ff['t'], 'r2': ff['r2'], 'n_years': ff['n_years'],
             'hist_mean_rate': hist_mean,
         })
@@ -377,16 +486,36 @@ def _input_disclosures(rows: pd.DataFrame) -> dict:
 
 
 def agent_c_judge(results: list[dict], answer_key: pd.DataFrame, fallback: dict | None = None) -> list[dict]:
-    """Agent C：此时才读答案，逐条判卷 + 行业均值基准。
+    """Agent C：此时才读判分参考数据，逐条判卷 + 行业均值基准。
 
-    优先使用判分答案库（35 家预置样本）；答案库里没有的公司-期，若用户输入表自带
+    优先使用判分参考数据（35 家预置样本）；判分参考数据里没有的公司-期，若用户输入表自带
     披露计提率/实际核销额列，则用输入自带值作对比（disclosed_source='input'）。
     """
+    ak_by_key = {}
+    year_vals: dict[str, list[float]] = {}
+    for _, ak_row in answer_key.iterrows():
+        key = (str(ak_row.get('code')), str(ak_row.get('year')))
+        ak_by_key.setdefault(key, ak_row)
+        if pd.notna(ak_row.get('disclosed_comp_rate')):
+            year_vals.setdefault(str(ak_row.get('year')), []).append(float(ak_row['disclosed_comp_rate']))
+    ind_avg_by_year = {y: sum(vs) / len(vs) for y, vs in year_vals.items() if vs}
+
     out = []
     for r in results:
-        ak = answer_key[(answer_key['code'] == r['code']) & (answer_key['year'].astype(str) == r['year'])]
-        disc = float(ak.iloc[0]['disclosed_comp_rate']) if len(ak) and pd.notna(ak.iloc[0]['disclosed_comp_rate']) else None
-        wo = float(ak.iloc[0]['actual_writeoff']) if len(ak) and pd.notna(ak.iloc[0]['actual_writeoff']) else None
+        ak = ak_by_key.get((str(r['code']), str(r['year'])))
+        disc = None
+        wo = None
+        page = None
+        if ak is not None:
+            if pd.notna(ak.get('disclosed_comp_rate')):
+                disc = float(ak['disclosed_comp_rate'])
+            if pd.notna(ak.get('actual_writeoff')):
+                wo = float(ak['actual_writeoff'])
+            if pd.notna(ak.get('prov_page')):
+                try:
+                    page = int(float(ak['prov_page']))
+                except Exception:
+                    page = None
         src = 'answer_key' if disc is not None else None
         fb = (fallback or {}).get((r['code'], str(r['year']))) or {}
         if disc is None and fb.get('disc') is not None:
@@ -394,14 +523,7 @@ def agent_c_judge(results: list[dict], answer_key: pd.DataFrame, fallback: dict 
             src = 'input'
         if wo is None and fb.get('wo') is not None:
             wo = fb['wo']
-        page = None
-        if len(ak) and pd.notna(ak.iloc[0].get('prov_page')):
-            try:
-                page = int(float(ak.iloc[0]['prov_page']))
-            except Exception:
-                page = None
-        ind_rows = answer_key[answer_key['year'].astype(str) == r['year']]['disclosed_comp_rate']
-        ind_avg = float(ind_rows.mean()) if len(ind_rows) else None
+        ind_avg = ind_avg_by_year.get(str(r['year']))
         r2 = dict(r)
         r2.update({
             'disclosed_rate': disc,
@@ -451,16 +573,32 @@ def run_pipeline(input_path, out_dir: str | Path | None = None, base: Path = BAS
     # 合并用户拖入的账龄到历史库（同公司同年以用户输入为准）
     if len(rows):
         h2 = hist.copy()
+        hist_keys = list(zip(h2['code'].astype(str), h2['year'].astype(str)))
+        key_to_idxs: dict[tuple[str, str], list[int]] = {}
+        for i, key in enumerate(hist_keys):
+            key_to_idxs.setdefault(key, []).append(i)
+        upd_cols = [c for c in ['ar_total'] + AGE_COLS + ['age_3py_merged'] if c in h2.columns]
+        new_records: list[dict] = []
+        new_idx: dict[tuple[str, str], int] = {}
         for _, r in rows.iterrows():
-            mask = (h2['code'] == r['code']) & (h2['year'].astype(str) == str(r['year']))
-            if mask.any():
-                for c in ['ar_total'] + AGE_COLS + ['age_3py_merged']:
-                    if c in h2.columns and c in r.index:
-                        h2.loc[mask, c] = r[c]
+            key = (str(r['code']), str(r['year']))
+            if key in key_to_idxs:
+                for idx in key_to_idxs[key]:
+                    for c in upd_cols:
+                        if c in r.index:
+                            h2.loc[idx, c] = r[c]
+            elif key in new_idx:
+                rec = new_records[new_idx[key]]
+                for c in ['name'] + upd_cols:
+                    if c in r.index:
+                        rec[c] = r.get(c)
             else:
                 rec = {c: r.get(c) for c in ['code', 'name', 'year', 'ar_total'] + AGE_COLS + ['age_3py_merged']}
                 rec['year'] = str(r['year'])
-                h2 = pd.concat([h2, pd.DataFrame([rec])], ignore_index=True)
+                new_idx[key] = len(new_records)
+                new_records.append(rec)
+        if new_records:
+            h2 = pd.concat([h2, pd.DataFrame(new_records)], ignore_index=True)
         hist_use = h2
     else:
         hist_use = hist
@@ -472,7 +610,7 @@ def run_pipeline(input_path, out_dir: str | Path | None = None, base: Path = BAS
     emit('B', 'done', results=[_compact_b(r) for r in b],
          message=f'完成 {len(b)} 家公司-期的迁徙率盲算与前瞻因子回归')
 
-    emit('C', 'running', message='盲算结果已锁定，开始读取判分答案并逐条复核')
+    emit('C', 'running', message='盲算结果已锁定，开始读取判分参考数据并逐条复核')
     c = agent_c_judge(b, load_answer_key(base), _input_disclosures(rows))
     emit('C', 'done', results=c,
          message=f'判卷完成：匹配披露值 {sum(1 for r in c if r.get("disclosed_rate") is not None)} / {len(c)} 条')

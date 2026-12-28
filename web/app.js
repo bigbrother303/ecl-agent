@@ -28,7 +28,7 @@
   };
 
   const S = {
-    meta: null, settings: { ai_base_url: '', ai_api_key: '', ai_model: '' },
+    meta: null, settings: { ai_base_url: '', ai_model: '', ai_api_key_set: false },
     ingest: null, mapping: null, activeNode: null, es: null, running: false,
     nodeEvents: {}, results: null, edgeState: {}, ctx: null,
   };
@@ -91,7 +91,7 @@
   }
 
   function hasAI() {
-    return !!(S.settings.ai_base_url && S.settings.ai_api_key && S.settings.ai_model);
+    return !!(S.settings.ai_base_url && S.settings.ai_model && S.settings.ai_api_key_set);
   }
 
   function updateAiPill() {
@@ -265,6 +265,7 @@
     selSheet.value = S.mapping.sheet || info.sheet || '';
     $('#inpHeaderRow').value = S.mapping.header_row || info.header_row || 1;
     $('#selUnit').value = S.mapping.unit || info.unit || '千元';
+    $('#selRateUnit').value = S.mapping.rate_unit || info.rate_unit || 'auto';
     $('#inpDefaultYear').value = S.mapping.default_year || '';
 
     renderMappingFields();
@@ -361,6 +362,7 @@
       sheet: $('#selSheet').value,
       header_row: Number($('#inpHeaderRow').value) || 1,
       unit: $('#selUnit').value,
+      rate_unit: $('#selRateUnit') ? $('#selRateUnit').value : 'auto',
       default_year: dy || null,
       columns,
       skip_row_patterns: (S.mapping && S.mapping.skip_row_patterns) || ['合计', '小计', '总计'],
@@ -719,6 +721,7 @@
       const rs = ev.results || [];
       const avg = rs.length ? rs.reduce((s, r) => s + (r.m0_rate || 0), 0) / rs.length : null;
       const ff = rs.length ? rs[0].forward_factor : null;
+      const ffSig = rs.length ? rs[0].forward_significant : null;
       let rows = '';
       rs.slice(0, 2).forEach((r) => {
         rows += `<div class="node-mini-row"><span>${esc(String(r.name).slice(0, 6))} ${esc(r.year)}</span><b>${pct(r.m0_rate)}</b></div>`;
@@ -727,7 +730,7 @@
         <div class="node-line">完成 <b>${rs.length}</b> 家公司-期盲算</div>
         <div class="node-chips">
           <span class="chip cyan">均 M0 ${pct(avg)}</span>
-          <span class="chip">前瞻因子 ${ff === null || ff === undefined ? '—' : Number(ff).toFixed(3)}</span>
+          <span class="chip">前瞻因子 ${ff === null || ff === undefined ? '—' : Number(ff).toFixed(3)}${ffSig === false ? '（回退）' : ''}</span>
         </div>
         ${rows || '<div class="node-idle">没有可盲算的有效行</div>'}`;
       return;
@@ -814,7 +817,7 @@
       issues.push(`<b>提示：</b>${results.length - matched.length} 条样本没有公司披露值可对比，只输出盲算 M0/M1 与行业迁徙基准。`);
     }
     const fromInput = results.filter((r) => r.disclosed_source === 'input').length;
-    if (fromInput) issues.push(`<b>提示：</b>其中 ${fromInput} 条公司披露值来自你上传表格自带的计提率列（不在预置判分答案库中）。`);
+    if (fromInput) issues.push(`<b>提示：</b>其中 ${fromInput} 条公司披露值来自你上传表格自带的计提率列（不在预置判分参考中）。`);
     const metaWarn = (result.meta && result.meta.warnings) || [];
     metaWarn.forEach((w) => issues.push('· ' + esc(w)));
     const box = $('#issuesBox');
@@ -920,6 +923,19 @@
     return html;
   }
 
+  function forwardFallbackText(r) {
+    if (r.forward_significant) return '斜率显著，已应用前瞻因子';
+    const reason = r.forward_fallback;
+    const map = {
+      insufficient_years: '年度样本不足 3 个，因子回退 1.0',
+      missing_macro_current: '缺少当期宏观数据，因子回退 1.0',
+      not_significant: '斜率不显著，因子回退 1.0',
+      invalid_fit: '回归结果无效，因子回退 1.0',
+      invalid_factor: '因子超出有效范围，回退 1.0',
+    };
+    return map[reason] || '因子按规则回退 1.0';
+  }
+
   function drawerB(ev) {
     const rs = ev.results || [];
     let html = `<h4>盲算结果（未使用公司披露值）</h4>`;
@@ -934,11 +950,11 @@
       html += `<h4>首条迁徙率 / 损失率明细（${esc(first.name)} ${esc(first.year)}）</h4>
         <div class="drawer-kv"><div class="k">各档迁徙率 m</div><div class="v">${(first.m || []).map((x) => (x * 100).toFixed(2) + '%').join(' / ')}</div></div>
         <div class="drawer-kv"><div class="k">历史损失率 h</div><div class="v">${(first.h || []).map((x) => (x * 100).toFixed(2) + '%').join(' / ')}</div></div>
-        <div class="drawer-kv"><div class="k">OLS 前瞻回归</div><div class="v">β = ${first.beta == null ? '—' : Number(first.beta).toFixed(4)} · t = ${first.t == null ? '—' : Number(first.t).toFixed(2)} · R² = ${first.r2 == null ? '—' : Number(first.r2).toFixed(3)} · 年度样本 ${first.n_years ?? '—'} 期</div></div>`;
+        <div class="drawer-kv"><div class="k">OLS 前瞻回归</div><div class="v">β = ${first.beta == null ? '—' : Number(first.beta).toFixed(4)} · t = ${first.t == null ? '—' : Number(first.t).toFixed(2)} · R² = ${first.r2 == null ? '—' : Number(first.r2).toFixed(3)} · 年度样本 ${first.n_years ?? '—'} 期 · ${forwardFallbackText(first)}</div></div>`;
     }
     html += `<h4>口径说明</h4><ul>
       <li>M0 = 账龄迁徙率法：用历史账龄滚迁中位数得到各档历史损失率 h，再按当期各档余额加权。</li>
-      <li>M1 = M0 × OLS 前瞻因子；景气指数 Z = 挖掘机销量同比/100 + (PMI−50)/10，年度样本不足 3 个时因子回退 1.0。</li>
+      <li>M1 = M0 × OLS 前瞻因子；景气指数 Z = 挖掘机销量同比/100 + (PMI−50)/10。年度样本不足 3 个、缺少当期宏观数据，或斜率 |t| 未超过双侧 5% 临界值时，因子回退 1.0。</li>
       <li>本阶段不读取公司披露的坏账准备或计提率。</li></ul>`;
     return html;
   }
@@ -954,8 +970,8 @@
     });
     html += '</table></div>';
     html += `<h4>口径说明</h4><ul>
-      <li>盲算结果锁定后，C 阶段才读取判分答案库中的公司自披露综合计提率与次年实际核销。</li>
-      <li>「行业平均」= 同年判分答案库全样本公司自披露综合计提率均值。</li>
+      <li>盲算结果锁定后，C 阶段才读取判分参考库中的公司自披露综合计提率与次年实际核销。</li>
+      <li>「行业平均」= 同年判分参考库全样本公司自披露综合计提率均值。</li>
       <li>综合计提率是存量、全周期口径；次年实际核销是单年流量口径，两者口径不同，不宜直接相减作为优劣判断。</li>
       <li>差异绝对值 &gt; 3 个百分点会进入复核工单。</li></ul>`;
     return html;
@@ -982,7 +998,10 @@
       if (res.ok) S.settings = res.settings;
     } catch (e) {}
     $('#setBaseUrl').value = S.settings.ai_base_url || '';
-    $('#setApiKey').value = S.settings.ai_api_key || '';
+    $('#setApiKey').value = '';
+    $('#setApiKey').placeholder = S.settings.ai_api_key_set ? '已保存（留空保持不变）' : 'sk-…（仅保存在本机，不会回显）';
+    $('#chkClearKey').checked = false;
+    $('#clearKeyRow').hidden = !S.settings.ai_api_key_set;
     $('#setModel').value = S.settings.ai_model || '';
     $('#testResult').textContent = '';
     $('#testResult').className = 'test-result';
@@ -1005,10 +1024,21 @@
 
   async function testAI() {
     const el = $('#testResult');
+    const typedKey = $('#setApiKey').value.trim();
+    if ($('#chkClearKey').checked && !typedKey) {
+      el.className = 'test-result bad';
+      el.textContent = '已勾选清除已保存的 API Key；请先取消勾选，或输入新 Key 后再测试。';
+      return;
+    }
+    if (!$('#setBaseUrl').value.trim()) {
+      el.className = 'test-result bad';
+      el.textContent = '请先填写 Base URL。';
+      return;
+    }
     el.className = 'test-result pending';
     el.textContent = '正在测试连接…';
     try {
-      const body = { ai_base_url: $('#setBaseUrl').value.trim(), ai_api_key: $('#setApiKey').value.trim(), ai_model: $('#setModel').value.trim() };
+      const body = { ai_base_url: $('#setBaseUrl').value.trim(), ai_api_key: typedKey, ai_model: $('#setModel').value.trim() };
       const res = await api('/api/settings/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       el.className = 'test-result ' + (res.ok ? 'ok' : 'bad');
       el.textContent = (res.ok ? '✓ ' : '✗ ') + (res.message || (res.ok ? '连接成功' : '连接失败'));
@@ -1020,11 +1050,15 @@
 
   async function saveSettings() {
     try {
-      const body = { ai_base_url: $('#setBaseUrl').value.trim(), ai_api_key: $('#setApiKey').value.trim(), ai_model: $('#setModel').value.trim() };
+      const body = { ai_base_url: $('#setBaseUrl').value.trim(), ai_model: $('#setModel').value.trim() };
+      const key = $('#setApiKey').value.trim();
+      if (key) body.ai_api_key = key;
+      else if ($('#chkClearKey').checked) body.clear_ai_api_key = true;
       const res = await api('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       if (!res.ok) throw new Error(res.error || '保存失败');
       S.settings = res.settings;
       updateAiPill();
+      $('#setApiKey').value = '';
       $('#settingsModal').hidden = true;
       toast('设置已保存', 'ok');
     } catch (e) { toast(e.message, 'err'); }

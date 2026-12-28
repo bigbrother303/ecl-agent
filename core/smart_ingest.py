@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -145,17 +146,36 @@ def _amount_to_qianyuan(v, default_unit: str = '千元') -> float | None:
     return n * UNIT_FACTOR[default_unit]
 
 
-def _rate_to_decimal(v) -> float | None:
-    """计提率统一为小数（0.1512 表示 15.12%）。"""
+RATE_MODES = ('auto', 'decimal', 'percent')
+
+
+def _norm_rate_mode(mode) -> str:
+    m = str(mode or 'auto').strip().lower()
+    return m if m in RATE_MODES else 'auto'
+
+
+def _rate_to_decimal(v, mode: str = 'auto') -> float | None:
+    """计提率统一为小数（0.1512 表示 15.12%）。
+
+    mode:
+    - auto：带 % 一律按百分数；无 % 时 >1 视为百分数（20→0.20），≤1 视为小数（0.85→0.85=85%）
+    - decimal：明确按小数写法（0.85→0.85=85%）
+    - percent：明确按百分数写法（0.85→0.0085=0.85%，20→0.20=20%）；带 % 仍只除一次
+    """
     if v is None:
         return None
+    mode = _norm_rate_mode(mode)
     if isinstance(v, str) and ('%' in v or '％' in v):
         # parse_number 已把带百分号的字符串除以 100，这里不能再次除以 100
         return parse_number(v)
     n = parse_number(v)
     if n is None:
         return None
-    if n > 1.0:  # 明显是百分数写法
+    if mode == 'percent':
+        return n / 100.0
+    if mode == 'decimal':
+        return n
+    if n > 1.0:  # 自动判断：>1 视为百分数写法
         n = n / 100.0
     return n
 
@@ -426,6 +446,7 @@ def heuristic_mapping(sheets: dict[str, pd.DataFrame]) -> dict:
                 default_year = _guess_default_year(raw, hdr)
                 best = {
                     'sheet': name, 'header_row': hdr, 'unit': unit or '千元', 'unit_guessed': not bool(unit),
+                    'rate_unit': 'auto',
                     'default_year': default_year, 'columns': cols, '_score': score,
                     'source': 'rules', 'confidence': None,
                     'notes': '使用内置规则识别表头与字段，可在下方手动调整映射',
@@ -434,6 +455,7 @@ def heuristic_mapping(sheets: dict[str, pd.DataFrame]) -> dict:
         first = next(iter(sheets.items()))
         hdr = guess_header_row(first[1])
         best = {'sheet': first[0], 'header_row': hdr, 'unit': '千元', 'unit_guessed': True,
+                'rate_unit': 'auto',
                 'default_year': None, 'columns': {}, '_score': 0, 'source': 'rules', 'confidence': None,
                 'notes': '未能自动识别应收账款字段，请手动指定列映射'}
     best.pop('_score', None)
@@ -569,6 +591,7 @@ def ai_map(profiles: list[dict], settings: dict) -> dict:
         'header_row': hdr,
         'unit': unit or '千元',
         'unit_guessed': unit is None,
+        'rate_unit': _norm_rate_mode(obj.get('rate_unit')),
         'default_year': dy,
         'columns': columns,
         'skip_row_patterns': skips,
@@ -589,19 +612,41 @@ def _chat_url(base_url: str) -> str:
     return u + '/v1/chat/completions'
 
 
+def _url_origin(url: str) -> tuple:
+    u = urllib.parse.urlsplit(url or '')
+    port = u.port
+    if port is None:
+        port = 443 if u.scheme.lower() == 'https' else 80 if u.scheme.lower() == 'http' else None
+    return (u.scheme.lower(), (u.hostname or '').lower(), port)
+
+
+class _SameHostRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """拒绝跨 origin（协议/主机/端口任一变化）重定向，避免 API Key 被转发。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if _url_origin(req.full_url) != _url_origin(newurl):
+            raise urllib.error.HTTPError(newurl, code, '拒绝跨域重定向以保护 API Key', headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _post_json(url: str, api_key: str, payload: dict, timeout: int = 60, with_json_format: bool = False):
+    opener = urllib.request.build_opener(_SameHostRedirectHandler())
+
     def do_request(body: dict):
         req = urllib.request.Request(
             url, data=json.dumps(body).encode('utf-8'),
             headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {api_key}'},
             method='POST')
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read().decode('utf-8', 'replace')
+            with opener.open(req, timeout=timeout) as resp:
+                raw_bytes = resp.read(2_000_001)
+                if len(raw_bytes) > 2_000_000:
+                    raise AIError('AI 接口返回内容过大（上限 2MB）')
+                raw = raw_bytes.decode('utf-8', 'replace')
         except urllib.error.HTTPError as e:
             detail = ''
             try:
-                detail = e.read().decode('utf-8', 'replace')[:300]
+                detail = e.read(2_000_000).decode('utf-8', 'replace')[:300]
             except Exception:  # noqa: BLE001
                 pass
             raise AIError(f'AI 接口返回 HTTP {e.code}：{detail}') from e
@@ -733,6 +778,7 @@ def apply_mapping(sheets: dict[str, pd.DataFrame], mapping: dict) -> tuple[pd.Da
     unit = _parse_unit(mapping.get('unit')) or UNIT_ALIASES.get(str(mapping.get('unit') or '千元'), '千元')
     if unit not in UNIT_FACTOR:
         unit = '千元'
+    rate_mode = _norm_rate_mode(mapping.get('rate_unit'))
     raw_default_year = mapping.get('default_year')
     default_year = _norm_year_text(raw_default_year) if raw_default_year not in (None, '', 'None', 'null') else None
     default_year = default_year or None
@@ -768,7 +814,7 @@ def apply_mapping(sheets: dict[str, pd.DataFrame], mapping: dict) -> tuple[pd.Da
             if k in AMOUNT_FIELDS:
                 rec[k] = _amount_to_qianyuan(v, unit)
             elif k == 'disclosed_comp_rate':
-                rec[k] = _rate_to_decimal(v)
+                rec[k] = _rate_to_decimal(v, rate_mode)
             elif k == 'year':
                 rec[k] = _norm_year_text(v)
             else:
@@ -812,6 +858,7 @@ def apply_mapping(sheets: dict[str, pd.DataFrame], mapping: dict) -> tuple[pd.Da
         'sheet': sheet,
         'header_row': header_row,
         'unit': unit,
+        'rate_unit': rate_mode,
         'default_year': default_year,
         'header_labels': headers,
         'columns': {k: {'index': idx, 'header': headers[idx] if idx < len(headers) else ''} for k, idx in col_map.items()},
@@ -904,6 +951,7 @@ def ingest_file(path: str | Path, settings: dict | None = None, mapping: dict | 
         mapping['source'] = 'manual'
         mapping['notes'] = '手动字段映射；修改后可再次点击「按当前映射重新解析」'
         mapping['confidence'] = None
+        mapping.setdefault('rate_unit', 'auto')
         mapping.setdefault('skip_row_patterns', ['合计', '小计', '总计'])
     # 若 AI 给的 sheet 不在工作簿里，尽量按名称模糊匹配，否则回退第一个 sheet
     if mapping.get('sheet') not in sheets:

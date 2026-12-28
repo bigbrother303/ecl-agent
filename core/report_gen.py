@@ -93,7 +93,7 @@ def _write_docx_stdlib(results: list[dict], orders: list[dict], docx_path: Path)
     pct = lambda v: f'{v*100:.2f}%' if isinstance(v, (int, float)) else '—'
     body = [_docx_para('工程机械行业应收账款 ECL 自动化计量报告', bold=True, size=32, after=160),
             _docx_para(f'生成时间：{datetime.now():%Y-%m-%d %H:%M:%S}　有效样本：{len(results)} 个公司-期', size=20, after=120),
-            _docx_para('一、模型 vs 平均值 vs 真实答案', bold=True, size=26, before=120, after=100)]
+            _docx_para('一、盲算与披露值对比', bold=True, size=26, before=120, after=100)]
     if results:
         rows = []
         for r in results:
@@ -112,7 +112,7 @@ def _write_docx_stdlib(results: list[dict], orders: list[dict], docx_path: Path)
         body.append(_docx_para('无超过阈值的异常项。', size=20))
     body.append(_docx_para('三、口径与方法说明', bold=True, size=26, before=160, after=100))
     for s in ['盲算 M0：账龄迁徙率法，仅使用账龄余额与历史迁徙，不读取公司披露。',
-              '盲算 M1：M0 × OLS 前瞻因子；样本年度不足 3 个时自动回退为 1.0。',
+              '盲算 M1：M0 × OLS 前瞻因子；年度样本不足 3 个、缺当期宏观数据或斜率 |t| 未过双侧 5% 临界值时回退为 1.0。',
               '历史均值基准：公司截至评估年末的历史平均实际核销率。',
               '行业平均基准：同年全样本公司自披露综合计提率的均值（仅判卷阶段使用）。',
               '综合计提率（存量、全周期）与次年实际核销率（流量、单年）口径不同，不宜直接相减比较。']:
@@ -171,10 +171,10 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
             ['输入公司-期数', len(results)],
             ['输入校验失败', len(errors)],
             ['M0口径', '账龄迁徙率法（不看公司披露）'],
-            ['M1口径', 'M0 × OLS前瞻因子（样本不足3年自动回退1.0）'],
+            ['M1口径', 'M0 × OLS前瞻因子（样本不足3年、缺当期宏观或斜率不显著时回退1.0）'],
             ['历史均值基准', '公司截至当年末的历史平均实际核销率'],
             ['行业平均基准', '同年全样本公司自披露综合计提率均值（仅C阶段使用）'],
-            ['真实答案', '公司年报自披露坏账准备/综合计提率'],
+            ['公司披露值', '公司年报自披露坏账准备/综合计提率'],
         ], columns=['项目', '说明'])
         info.to_excel(xw, sheet_name='说明', index=False)
     # 列宽美化
@@ -194,7 +194,7 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
     lines = ['# 工程机械行业应收账款 ECL 自动化计量 · 对比结果', '',
              f'生成时间：{datetime.now():%Y-%m-%d %H:%M:%S}　|　有效样本：{len(results)} 个公司-期　|　校验失败：{len(errors)}', '']
     if len(df):
-        lines.append('## 一、模型 vs 平均值 vs 真实答案')
+        lines.append('## 一、盲算与披露值对比')
         lines.append('')
         lines.append('| 公司 | 年份 | 盲算M0 | 盲算M1前瞻 | 公司自披露 | M0−披露(pp) | 历史均值基准 | 行业平均 | 次年实际核销(千元) |')
         lines.append('|---|---|---:|---:|---:|---:|---:|---:|---:|')
@@ -218,8 +218,8 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
             lines.append(f"- 第 {e.get('row')} 行 {e.get('code')} {e.get('year')}：{e.get('error')}")
     lines += ['', '## 口径提醒', '',
               '1. 综合计提率为存量、全周期口径，次年实际核销为单年流量口径，二者口径不同，不宜直接相减作为优劣判断。',
-              '2. 本流程 Agent A/B 不读取公司披露答案；仅 Agent C 判卷阶段读取答案。',
-              '3. 前瞻 OLS 年度样本较少时，如统计不显著则回退为因子 1.0。']
+              '2. 本流程 Agent A/B 不读取公司披露值；仅 Agent C 判卷阶段读取判分参考数据。',
+              '3. 前瞻 OLS 年度样本少于 3 个、缺当期宏观数据，或斜率 |t| 未超过双侧 5% 临界值时，前瞻因子回退为 1.0。']
     md_path.write_text('\n'.join(lines), encoding='utf-8')
 
     # Word：优先用 python-docx（样式更丰富）；本机没有时用内置 OOXML 生成器兜底，保证 Word 报告始终产出
@@ -229,7 +229,7 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
         doc = Document()
         doc.add_heading('工程机械行业应收账款 ECL 自动化计量报告', level=0)
         doc.add_paragraph(f'生成时间：{datetime.now():%Y-%m-%d %H:%M:%S}　有效样本：{len(results)} 个公司-期')
-        doc.add_heading('一、模型 vs 平均值 vs 真实答案', level=1)
+        doc.add_heading('一、盲算与披露值对比', level=1)
         if len(df):
             t = doc.add_table(rows=1, cols=6)
             t.style = 'Table Grid'
@@ -251,7 +251,7 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
             doc.add_paragraph('无超过阈值的异常项。')
         doc.add_heading('三、口径与方法说明', level=1)
         for s in ['盲算 M0：账龄迁徙率法，仅使用账龄余额与历史迁徙，不读取公司披露。',
-                  '盲算 M1：M0 × OLS 前瞻因子；样本年度不足 3 个时自动回退为 1.0。',
+                  '盲算 M1：M0 × OLS 前瞻因子；年度样本不足 3 个、缺当期宏观数据或斜率 |t| 未过双侧 5% 临界值时回退为 1.0。',
                   '历史均值基准：公司截至评估年末的历史平均实际核销率。',
                   '行业平均基准：同年全样本公司自披露综合计提率的均值（仅判卷阶段使用）。',
                   '综合计提率（存量、全周期）与次年实际核销率（流量、单年）口径不同，不宜直接相减比较。']:
@@ -272,13 +272,13 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
         prs = Presentation()
         slide = prs.slides.add_slide(prs.slide_layouts[0])
         slide.shapes.title.text = '工程机械行业应收账款\nECL 自动化计量 Agent'
-        slide.placeholders[1].text = f'三 Agent 盲算回测 · {datetime.now():%Y-%m-%d}'
+        slide.placeholders[1].text = f'三阶段盲算回测 · {datetime.now():%Y-%m-%d}'
         slide = prs.slides.add_slide(prs.slide_layouts[1])
-        slide.shapes.title.text = '方法：三 Agent 分工'
+        slide.shapes.title.text = '方法：三阶段分工'
         tf = slide.placeholders[1].text_frame
         for s in ['Agent A 信息读入：读取账龄表、校验单位与勾稽',
-                  'Agent B 计量计算：迁徙率法算历史损失率 + OLS 前瞻系数（统计不显著自动回退）',
-                  'Agent C 复核交付：盲算锁定后才读公司答案，对比自披露与历史均值，生成报告与复核工单']:
+                  'Agent B 计量计算：迁徙率法算历史损失率 + OLS 前瞻系数（不足3年、缺当期宏观或不显著自动回退1.0）',
+                  'Agent C 复核交付：盲算锁定后才读披露参考，对比自披露与历史均值，生成报告与复核工单']:
             tf.add_paragraph().text = s
         slide = prs.slides.add_slide(prs.slide_layouts[1])
         slide.shapes.title.text = '本次输入结果'
@@ -293,7 +293,7 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
         slide.shapes.title.text = '局限与诚实结论'
         tf = slide.placeholders[1].text_frame
         for s in ['本工具用于辅助复核，不替代公司财务判断；公开数据不含内部逐笔客户信息',
-                  '前瞻 OLS 年度样本较少，统计不显著时自动回退',
+                  '前瞻 OLS 年度样本较少、缺当期宏观或斜率不显著时自动回退为 1.0',
                   '综合计提率（存量）与次年核销（流量）口径不同，不宜直接相减比较']:
             tf.add_paragraph().text = s
         prs.save(pptx_path)

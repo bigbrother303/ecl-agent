@@ -41,7 +41,7 @@ def test_reports_contents_and_work_orders(tmp_path):
     assert any(orders['公司'] == '坏数据公司')
     md = Path(outs['markdown']).read_text(encoding='utf-8')
     assert '中联重科' in md and '盲算M0' in md and '坏数据公司' in md
-    assert 'Agent A/B 不读取公司披露答案' in md
+    assert 'Agent A/B 不读取公司披露值' in md
     # 阈值以下的样本（三一重工 2024 +1.4pp）不进工单
     assert not any((orders['公司'] == '三一重工') & (orders['年份'].astype(str) == '2024'))
 

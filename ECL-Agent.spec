@@ -5,11 +5,11 @@ from pathlib import Path
 
 ROOT = Path(SPECPATH)
 ICON = str(ROOT / 'assets' / 'icon.ico') if sys.platform == 'win32' else None
+DATA_FILES = ['历史账龄库.csv', '历史核销标签.csv', '宏观时序.csv', '判分参考_公司披露值.csv', '输入模板.xlsx']
 DATAS = [
     (str(ROOT / 'web'), 'web'),
-    (str(ROOT / 'data'), 'data'),
     (str(ROOT / 'docs'), 'docs'),
-]
+] + [(str(ROOT / 'data' / f), 'data') for f in DATA_FILES]
 HIDDEN = [
     'server',
     'core',

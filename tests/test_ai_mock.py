@@ -269,3 +269,66 @@ def test_ingest_and_server_use_ai_settings_without_leaking_key(api_server, mock_
     assert 'mock-key-not-real' not in json.dumps(payload, ensure_ascii=False)
     # 授权头只发给用户配置的 mock 地址
     assert any(c['headers'].get('Authorization') == 'Bearer mock-key-not-real' for c in state.calls)
+
+
+def test_redirect_origin_matches_only_same_scheme_host_port():
+    assert si._url_origin('https://api.example.com/v1') == si._url_origin('https://api.example.com:443/v2')
+    assert si._url_origin('http://127.0.0.1:8080/v1') != si._url_origin('http://127.0.0.1:8081/v1')
+    assert si._url_origin('https://api.example.com/v1') != si._url_origin('http://api.example.com/v1')
+
+
+def test_cross_origin_redirect_never_forwards_api_key():
+    """跨 origin（同主机不同端口/改协议/改主机）重定向不得把 API Key 转发。"""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    received = []
+
+    class Evil(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            received.append({'method': 'GET', 'headers': dict(self.headers)})
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{}')
+
+        def do_POST(self):
+            received.append({'method': 'POST', 'headers': dict(self.headers)})
+            body = b'{"choices":[{"message":{"content":"{}"}}]}'
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    evil = ThreadingHTTPServer(('127.0.0.1', 0), Evil)
+    evil.daemon_threads = True
+    evil_port = evil.server_address[1]
+    threading.Thread(target=evil.serve_forever, daemon=True).start()
+
+    class Redirector(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get('Content-Length', '0')))
+            # 同主机 127.0.0.1，但不同端口；旧检查只看 hostname 会放行
+            self.send_response(302)
+            self.send_header('Location', f'http://127.0.0.1:{evil_port}/v1/chat/completions')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+
+    red = ThreadingHTTPServer(('127.0.0.1', 0), Redirector)
+    red.daemon_threads = True
+    red_port = red.server_address[1]
+    threading.Thread(target=red.serve_forever, daemon=True).start()
+    try:
+        ok, msg = si.test_ai({'ai_base_url': f'http://127.0.0.1:{red_port}/v1', 'ai_api_key': 'secret-redirect-key', 'ai_model': 'm'})
+        assert ok is False
+        assert '302' in msg or '跨域' in msg
+        assert received == []  # 不同端口的目标服务不应收到任何请求
+    finally:
+        red.shutdown(); red.server_close()
+        evil.shutdown(); evil.server_close()

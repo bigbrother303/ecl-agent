@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ECL Agent · 应收账款预期信用损失三 Agent 计量台</title>
+<title>ECL Agent · 应收账款预期信用损失三阶段计量台</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230ea5e9'/%3E%3Cpath d='M8 22V10h11v3h-8v2h6v3h-6v1h9v3z' fill='%23041626'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/static/style.css">
 </head>
@@ -19,7 +19,7 @@
       </div>
       <div class="brand-text">
         <div class="brand-name">ECL Agent</div>
-        <div class="brand-sub">应收账款预期信用损失 · 三 Agent 计量台</div>
+        <div class="brand-sub">应收账款预期信用损失 · 三阶段计量台</div>
       </div>
     </div>
     <div class="top-actions">
@@ -76,7 +76,7 @@
           <div class="proof-item"><b>35 家</b><span>工程机械及产业链公司</span></div>
           <div class="proof-item"><b>198 份</b><span>年报 / 半年报，数据可溯源至页码</span></div>
           <div class="proof-item"><b>0.83–0.94</b><span>盲算与公司披露值的截面相关系数</span></div>
-          <div class="proof-item"><b>MAE −21.7%</b><span>公平回测相对历史均值基准的降幅</span></div>
+          <div class="proof-item"><b>MAE −21.7%</b><span>历史研究回测降幅（原前瞻因子口径；当前版本对不显著因子回退 1.0）</span></div>
         </div>
       </div>
     </section>
@@ -104,6 +104,14 @@
             <label class="field"><span>表头行</span><input type="number" id="inpHeaderRow" min="1" max="500" step="1"></label>
             <label class="field"><span>金额单位</span><select id="selUnit"><option value="千元">千元</option><option value="万元">万元</option><option value="百万元">百万元</option><option value="元">元</option><option value="亿元">亿元</option></select></label>
             <label class="field"><span>默认年份</span><input type="text" id="inpDefaultYear" placeholder="无年份列时填写"></label>
+          </div>
+          <div class="mapping-rate">
+            <label class="field"><span>计提率写法</span><select id="selRateUnit">
+              <option value="auto">自动判断</option>
+              <option value="decimal">小数（0.85 = 85%）</option>
+              <option value="percent">百分数（0.85 = 0.85%）</option>
+            </select></label>
+            <span class="rate-hint">带 % 的值始终按百分数解析。自动：≤1 视为小数（0.85 = 85%），&gt;1 视为百分数（20 = 20%）；要填 0.85% 请选「百分数」。修改后点「按当前映射重新解析」。</span>
           </div>
           <div class="mapping-fields" id="mappingFields"></div>
           <div class="warnings" id="prepareWarnings" hidden></div>
@@ -227,10 +235,11 @@
         <button class="chip-btn" data-preset="ollama">本地 Ollama</button>
       </div>
       <label class="field full"><span>Base URL</span><input type="text" id="setBaseUrl" placeholder="https://api.deepseek.com/v1" autocomplete="off"></label>
-      <label class="field full"><span>API Key</span><input type="password" id="setApiKey" placeholder="sk-…（仅保存在本机配置文件中）" autocomplete="off"></label>
+      <label class="field full"><span>API Key</span><input type="password" id="setApiKey" placeholder="sk-…（仅保存在本机，不会回显）" autocomplete="new-password"></label>
+      <label class="check-row" id="clearKeyRow" hidden><input type="checkbox" id="chkClearKey"><span>清除已保存的 API Key</span></label>
       <label class="field full"><span>模型名</span><input type="text" id="setModel" placeholder="deepseek-chat" autocomplete="off"></label>
       <div class="test-result" id="testResult"></div>
-      <p class="modal-tip">未配置 API Key 时，系统使用内置规则与手动字段映射，计量与报告生成不受影响。</p>
+      <p class="modal-tip">未配置 API Key 时，系统使用内置规则与手动字段映射，计量与报告生成不受影响。配置云端接口时，识表仅发送工作表预览行到该接口；使用本地模型或内置规则时数据不出本机。API Key 只保存在本机配置文件，页面不会回显明文。</p>
     </div>
     <div class="modal-foot">
       <button class="btn ghost" id="btnTestAI">测试连接</button>

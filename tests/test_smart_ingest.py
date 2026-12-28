@@ -142,7 +142,7 @@ def test_case_d_new_company_half_year_missing_year(tmp_path):
     # 2024H1 的年度归属：按 2024 年度计算（迁徙对 t+1 ≤ 2024）
     r_h1 = [x for x in r['results'] if x['year'] == '2024H1'][0]
     assert r_h1['m0_rate'] > 0
-    # 新公司不在判分答案库，但输入表自带披露率 → C 阶段用表内自带值对比
+    # 新公司不在判分参考样本中，但输入表自带披露率 → C 阶段用表内自带值对比
     assert r_h1['disclosed_rate'] == pytest.approx(0.125)
     assert r_h1['disclosed_source'] == 'input'
 
@@ -255,3 +255,64 @@ def test_manual_mapping_override(tmp_path):
     res2 = si.ingest_file(p, mapping=mapping2)
     assert res2['diagnosis']['ready'] is True
     assert res2['df'].iloc[0]['ar_total'] == 1000
+
+
+def test_rate_to_decimal_modes():
+    # 带 % 的值永远只除一次：0.85% -> 0.0085
+    assert si._rate_to_decimal('0.85%') == pytest.approx(0.0085)
+    assert si._rate_to_decimal('12.5%') == pytest.approx(0.125)
+    assert si._rate_to_decimal('0.85%', 'percent') == pytest.approx(0.0085)
+    assert si._rate_to_decimal('0.85%', 'decimal') == pytest.approx(0.0085)
+    # auto：<=1 视为小数，>1 视为百分数
+    assert si._rate_to_decimal(0.85) == pytest.approx(0.85)
+    assert si._rate_to_decimal('0.85') == pytest.approx(0.85)
+    assert si._rate_to_decimal(20) == pytest.approx(0.20)
+    # percent：0.85 -> 0.85% = 0.0085；20 -> 20% = 0.20
+    assert si._rate_to_decimal(0.85, 'percent') == pytest.approx(0.0085)
+    assert si._rate_to_decimal('20', 'percent') == pytest.approx(0.20)
+    # decimal：明确按小数；0.85 -> 85%
+    assert si._rate_to_decimal(0.85, 'decimal') == pytest.approx(0.85)
+    assert si._rate_to_decimal(0.0085, 'decimal') == pytest.approx(0.0085)
+    assert si._rate_to_decimal(None, 'percent') is None
+
+
+def test_ingest_rate_unit_percent_override(tmp_path):
+    rows = [
+        ['股票代码', '公司名称', '年份', '应收账款合计', '1年以内', '1-2年', '2-3年', '3-4年', '4-5年', '5年以上', '公司披露计提率'],
+        ['688999', '测试公司', 2024, 1000, 600, 200, 100, 50, 30, 20, 0.85],
+    ]
+    p = save_xlsx(tmp_path / 'rate.xlsx', rows)
+    base = si.ingest_file(p)
+    mapping = dict(base['mapping'])
+    mapping['rate_unit'] = 'percent'
+    res = si.ingest_file(p, mapping=mapping)
+    assert res['info']['rate_unit'] == 'percent'
+    assert res['df'].iloc[0]['disclosed_comp_rate'] == pytest.approx(0.0085)
+    # 自动模式保留原语义 0.85 = 85%
+    res_auto = si.ingest_file(p)
+    assert res_auto['info']['rate_unit'] == 'auto'
+    assert res_auto['df'].iloc[0]['disclosed_comp_rate'] == pytest.approx(0.85)
+
+
+def test_rate_unit_decimal_and_percent_string_ingest(tmp_path):
+    rows = [
+        ['股票代码', '公司名称', '年份', '应收账款合计', '1年以内', '1-2年', '2-3年', '3-4年', '4-5年', '5年以上', '公司披露计提率'],
+        ['688998', '测试公司', 2024, 1000, 600, 200, 100, 50, 30, 20, '0.85'],
+    ]
+    p = save_xlsx(tmp_path / 'rate2.xlsx', rows)
+    base = si.ingest_file(p)
+    m = dict(base['mapping'])
+    m['rate_unit'] = 'decimal'
+    r_dec = si.ingest_file(p, mapping=m)
+    assert r_dec['df'].iloc[0]['disclosed_comp_rate'] == pytest.approx(0.85)
+    m['rate_unit'] = 'percent'
+    r_pct = si.ingest_file(p, mapping=m)
+    assert r_pct['df'].iloc[0]['disclosed_comp_rate'] == pytest.approx(0.0085)
+    # 带 % 的字符串在 percent 模式下也只除一次
+    rows[1][10] = '0.85%'
+    p2 = save_xlsx(tmp_path / 'rate3.xlsx', rows)
+    base2 = si.ingest_file(p2)
+    m2 = dict(base2['mapping'])
+    m2['rate_unit'] = 'percent'
+    r_pct2 = si.ingest_file(p2, mapping=m2)
+    assert r_pct2['df'].iloc[0]['disclosed_comp_rate'] == pytest.approx(0.0085)
