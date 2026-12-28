@@ -254,9 +254,9 @@ def test_source_quote_unit_and_merged_conflict_validation():
     no_unit.pop('unit')
     r_unit = ws.normalize_candidate(no_unit, doc_names, doc_texts)
     assert r_unit['status'] == 'needs_review' and any('金额单位' in i for i in r_unit['issues'])
-    # 同时给六档和合并档：需复核
+    # 同时给六档和合并档且不一致：需复核
     r_merge = ws.normalize_candidate(dict(base_raw, age_3py_merged=200), doc_names, doc_texts)
-    assert r_merge['status'] == 'needs_review' and any('二选一' in i for i in r_merge['issues'])
+    assert r_merge['status'] == 'needs_review' and any('不一致' in i for i in r_merge['issues'])
 
 
 def test_text_fallback_unit_suffix_and_unknown_unit(tmp_path):
@@ -420,3 +420,24 @@ def test_vision_image_downsampling_and_total_cap(tmp_path, monkeypatch):
     res = ws.extract_workspace(docs, paths, settings)
     assert len(captured['images']) == 1
     assert any('总大小' in u.get('reason', '') for u in res['unresolved'])
+
+
+def test_six_buckets_with_consistent_merged_bucket_is_cleared(tmp_path):
+    txt = tmp_path / '年报账龄.txt'
+    txt.write_text('达刚控股 300103 2024 年 单位：元\n'
+                   '1年以内 91,195,673.29\n1至2年 47,694,399.62\n2至3年 75,944,834.70\n'
+                   '3至4年 22,938,363.97\n4至5年 21,568,913.96\n5年以上 12,838,045.26\n'
+                   '3年以上 57,345,323.19\n合计 272,180,230.80\n', encoding='utf-8')
+    doc = ws.read_document(txt, txt.name)
+    raw = {
+        'code': '300103', 'name': '达刚控股', 'year': '2024', 'unit': '元',
+        'ar_total': '272,180,230.80', 'age_1y': '91,195,673.29', 'age_1_2y': '47,694,399.62',
+        'age_2_3y': '75,944,834.70', 'age_3_4y': '22,938,363.97', 'age_4_5y': '21,568,913.96',
+        'age_5py': '12,838,045.26', 'age_3py_merged': '57,345,323.19',
+        'source_file': txt.name, 'source_locator': '账龄表',
+        'evidence_quote': '1年以内 91,195,673.29', 'confidence': 0.9,
+    }
+    rec = ws.normalize_candidate(raw, {txt.name}, {txt.name: doc['text']})
+    assert rec['age_3py_merged'] is None
+    assert rec['status'] == 'ready', rec['issues']
+    assert rec['ar_total'] == pytest.approx(272180.2308)

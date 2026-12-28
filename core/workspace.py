@@ -487,7 +487,13 @@ def normalize_candidate(raw: dict, doc_names: set[str], doc_texts: dict[str, str
     six_all = all(rec.get(c) is not None for c in ['age_1y', 'age_1_2y', 'age_2_3y', 'age_3_4y', 'age_4_5y', 'age_5py'])
     has_merged = rec.get('age_3py_merged') is not None
     if six_all and has_merged:
-        issues.append('同时提供了六档账龄与3年以上合并档，请二选一')
+        # 年报常同时列示“3年以上”小计与 3-4/4-5/5年以上明细：小计一致时保留六档并清空合并档
+        merged_sum = sum(rec[c] for c in ['age_3_4y', 'age_4_5y', 'age_5py'])
+        if abs(merged_sum - rec['age_3py_merged']) <= 2.0:
+            rec['age_3py_merged'] = None
+            has_merged = False
+        else:
+            issues.append(f'六档账龄与3年以上合并档同时存在且不一致（明细合计 {merged_sum:,.2f} vs 合并档 {rec["age_3py_merged"]:,.2f} 千元）')
     has_six = six_all and not has_merged
     has_four = all(rec.get(c) is not None for c in ['age_1y', 'age_1_2y', 'age_2_3y', 'age_3py_merged'])
     if has_six and rec['ar_total']:
@@ -509,13 +515,17 @@ def normalize_candidate(raw: dict, doc_names: set[str], doc_texts: dict[str, str
         if all(not str(s.get('quote') or '').strip() for s in sources):
             issues.append('缺少证据摘录，请人工核对来源')
         elif doc_texts:
-            for src in sources:
-                if src.get('missing') or not src.get('quote'):
-                    continue
-                corpus = doc_texts.get(src.get('file'))
-                if corpus is not None and not _quote_supported(src['quote'], corpus):
-                    issues.append(f'证据摘录未能与来源文档直接匹配（{src.get("file")}），请人工核对')
-                    break
+            meaningful = [s for s in sources if len(_norm_for_match(s.get('quote') or '')) >= 4]
+            if not meaningful:
+                issues.append('缺少足够证据摘录，请人工核对来源')
+            else:
+                for src in meaningful:
+                    if src.get('missing'):
+                        continue
+                    corpus = doc_texts.get(src.get('file'))
+                    if corpus is not None and not _quote_supported(src['quote'], corpus):
+                        issues.append(f'证据摘录未能与来源文档直接匹配（{src.get("file")}），请人工核对')
+                        break
     try:
         conf = float(raw.get('confidence'))
         conf = max(0.0, min(1.0, conf))
