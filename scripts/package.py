@@ -26,6 +26,10 @@ USAGE = USAGE.replace('\\\\', '\\')
 
 
 def main() -> int:
+    try:
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
     if not DIST.is_dir():
         print(f'未找到构建目录：{DIST}', file=sys.stderr)
         return 1
