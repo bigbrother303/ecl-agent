@@ -147,7 +147,8 @@ def test_version_consistency_across_sources(tmp_path):
     assert m and m.group(1) == version
     wf = (ROOT / '.github' / 'workflows' / 'build.yml').read_text(encoding='utf-8')
     assert 'steps.ver.outputs.version' in wf and 'scripts/sync_version.py' in wf
-    assert '3.4.0' not in wf or 'VERSION' in wf  # workflow 不再写死版本资产名
+    import re as _re
+    assert not _re.search(r'ECL-Agent-Setup-\d+\.\d+\.\d+\.exe', wf)  # workflow 不写死版本资产名
     readme = (ROOT / 'README.md').read_text(encoding='utf-8')
     assert f'ECL-Agent-Setup-{version}.exe' in readme
     # 同步脚本：修改 VERSION 后能把 .iss 版本同步过去（在临时副本上验证）

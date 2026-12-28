@@ -30,7 +30,7 @@
 
 ### 方式一：Windows（推荐）
 
-- **安装版（推荐）**：到 [Releases](https://github.com/bigbrother303/ecl-agent/releases) 下载并双击 **`ECL-Agent-Setup-3.4.0.exe`**，按向导安装（无需管理员权限）；完成后自动创建桌面与开始菜单快捷方式，并启动 `ECL计量Agent.exe`。
+- **安装版（推荐）**：到 [Releases](https://github.com/bigbrother303/ecl-agent/releases) 下载并双击 **`ECL-Agent-Setup-3.5.0.exe`**，按向导安装（无需管理员权限）；完成后自动创建桌面与开始菜单快捷方式，并启动 `ECL计量Agent.exe`。
 - **绿色版**：下载 **`ECL-Agent-windows-x64.zip`**，解压后双击 `ECL计量Agent.exe` 即可（免安装，便于放到 U 盘或共享目录）。
 1. 启动后会打开本地页面 `http://127.0.0.1:8765`。
 2. 默认进入「证据工作区」：可点击「载入示例工作区」体验表格片段 + 文字标注的 AI 抽取；或切到「单表映射」拖入已整理好的 Excel/CSV（也可点击「载入示例数据」）。
@@ -204,7 +204,7 @@ pip install -r requirements.txt pyinstaller
 pyinstaller --noconfirm --clean ECL-Agent.spec
 python scripts/package.py
 # 产物：dist\ECL-Agent-windows-x64.zip
-# 安装包（需 Inno Setup 6）：ISCC.exe installer\ecl-agent.iss → dist\ECL-Agent-Setup-3.4.0.exe
+# 安装包（需 Inno Setup 6）：ISCC.exe installer\ecl-agent.iss → dist\ECL-Agent-Setup-3.5.0.exe
 ```
 
 本地 Linux 构建：
