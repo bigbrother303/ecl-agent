@@ -1,13 +1,13 @@
 {
- "note": "golden for current implementation (significance gate: insignificant OLS forward factor falls back to 1.0); M0/other fields match legacy",
+ "note": "golden for current implementation (strict prior forward factor incl. ybar s<=T-1, significance gate fallback 1.0; industry average baseline uses leave-one-out excluding own disclosure)",
  "template": {
   "n_input": 4,
   "n_valid": 4,
   "n_results": 4,
   "n_errors": 0,
-  "results_sha256": "4daf1396ddfefa55b89ac24a584f0966316c73c47b5cc28e646b95dd4de36d81",
+  "results_sha256": "b21c6bd5a50c4acbd75c14db52d147ad6e57ad0f6e95a636e6e5dc65b7fadf12",
   "errors_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-  "legacy_m0_results_sha256": "99a0507a87b5c6a00aa8df3b6d17e80ccc066c856f1f660448acd4a9f26b66f6",
+  "legacy_m0_results_sha256": "d272f1836057a991920fc5b7f43c73819bafe055d448a8e729976b05a670dda6",
   "legacy_m0_equal": true
  },
  "history_numeric": {
@@ -15,9 +15,9 @@
   "n_valid": 151,
   "n_results": 151,
   "n_errors": 12,
-  "results_sha256": "c5c8ac6aaf5991513d92f83aca3a454d0c4d8198d3d5f4946528b6fb2d6f0e09",
+  "results_sha256": "5e6ce1208f8b5c3400d35a2c5221b037a59b4523f12311906040eaa3bf1cdfc7",
   "errors_sha256": "2db020c00629b71668f40908488de953d1ac19acb6404528ebdf7a925752a535",
-  "legacy_m0_results_sha256": "fc345c454576456173250d89cdf64c3f048ab3f5a3a998e4952933650aa077aa",
+  "legacy_m0_results_sha256": "09b504b21eae181e2cd0ff6b91f85db642c2488a270cd882464ecb6ffd36f30d",
   "legacy_m0_equal": true
  }
 }

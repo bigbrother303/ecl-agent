@@ -135,7 +135,7 @@ def _write_docx_stdlib(results: list[dict], orders: list[dict], docx_path: Path,
     for s in ['盲算 M0：账龄迁徙率法，仅使用账龄余额与历史迁徙，不读取公司披露。',
               '盲算 M1：M0 × OLS 前瞻因子；年度样本不足 3 个、缺当期宏观数据或斜率 |t| 未过双侧 5% 临界值时回退为 1.0。',
               '历史均值基准：公司截至评估年末的历史平均实际核销率。',
-              '行业平均基准：同年全样本公司自披露综合计提率的均值（仅判卷阶段使用）。',
+              '行业平均基准：同年行业公司自披露综合计提率的均值，采用留一法剔除本公司自身披露值（仅判卷阶段使用）。',
               '综合计提率（存量、全周期）与当年实际核销（流量、单年）口径不同，不宜直接相减比较。']:
         body.append(_docx_para('• ' + s, size=20, after=60))
     ev_rows = _evidence_flat(evidence)
@@ -204,7 +204,7 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
             ['M0口径', '账龄迁徙率法（不看公司披露）'],
             ['M1口径', 'M0 × OLS前瞻因子（样本不足3年、缺当期宏观或斜率不显著时回退1.0）'],
             ['历史均值基准', '公司截至当年末的历史平均实际核销率'],
-            ['行业平均基准', '同年全样本公司自披露综合计提率均值（仅C阶段使用）'],
+            ['行业平均基准', '同年行业公司自披露综合计提率均值（留一法，剔除本公司自身，仅C阶段使用）'],
             ['公司披露值', '公司年报自披露坏账准备/综合计提率'],
         ], columns=['项目', '说明'])
         info.to_excel(xw, sheet_name='说明', index=False)
@@ -241,7 +241,7 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
                          f"{r['actual_writeoff'] if r['actual_writeoff'] is not None else '—'} |")
         lines.append('')
         lines.append('> 说明：盲算 M0 只看账龄迁徙率（不看公司披露）；M1 为叠加 OLS 前瞻因子的版本；'
-                     '「历史均值基准」= 公司过去几年平均实际核销率；「行业平均」= 同年全样本公司披露计提率均值。')
+                     '「历史均值基准」= 公司过去几年平均实际核销率；「行业平均」= 同年行业公司披露计提率均值（留一法，剔除本公司自身）。')
     if len(orders_df):
         lines += ['', '## 二、复核工单（模拟）', '']
         for _, o in orders_df.iterrows():
@@ -299,7 +299,7 @@ def generate_reports(results: list[dict], errors: list[dict], out_dir: Path, ts:
         for s in ['盲算 M0：账龄迁徙率法，仅使用账龄余额与历史迁徙，不读取公司披露。',
                   '盲算 M1：M0 × OLS 前瞻因子；年度样本不足 3 个、缺当期宏观数据或斜率 |t| 未过双侧 5% 临界值时回退为 1.0。',
                   '历史均值基准：公司截至评估年末的历史平均实际核销率。',
-                  '行业平均基准：同年全样本公司自披露综合计提率的均值（仅判卷阶段使用）。',
+                  '行业平均基准：同年行业公司自披露综合计提率的均值，采用留一法剔除本公司自身披露值（仅判卷阶段使用）。',
                   '综合计提率（存量、全周期）与当年实际核销（流量、单年）口径不同，不宜直接相减比较。']:
             doc.add_paragraph(s, style='List Bullet')
         ev_rows = _evidence_flat(evidence)

@@ -99,7 +99,10 @@ def _shrunk_predictions(rows: pd.DataFrame, hist: pd.DataFrame) -> dict[tuple[st
 
 
 def _huber_forward_factor(labels: pd.DataFrame, macro: pd.DataFrame, T: int) -> dict:
-    """稳健回归（Huber IRLS, delta=1.345）估计的前瞻因子（实验对照，不设显著性门槛）。"""
+    """稳健回归（Huber IRLS, delta=1.345）估计的前瞻因子（实验对照，不设显著性门槛）。
+
+    与 `pipeline._forward_factor` 保持一致：训练对 s+1 <= T-1，归一化基准 ybar 只用 s <= T-1。
+    """
     zs, ys = [], []
     for s in range(2021, T - 1):
         Z = pipeline._macro_Z(macro, str(s))
@@ -115,8 +118,9 @@ def _huber_forward_factor(labels: pd.DataFrame, macro: pd.DataFrame, T: int) -> 
         if ar > 0 and pd.notna(wn):
             zs.append(Z)
             ys.append(float(wn) / float(ar))
+    # 严格先验：归一化基准只用 s <= T-1 已实现年度，不读评估年度 T 的核销标签
     past = []
-    for s in range(2021, T + 1):
+    for s in range(2021, T):
         ar_by, wo_by = pipeline._aligned_year_totals(labels, str(s))
         common = set(ar_by) & set(wo_by)
         ar = sum(ar_by[c] for c in common)
@@ -330,8 +334,8 @@ def run_backtest(base: Path = pipeline.BASE, start_year: int = DEFAULT_START,
         'methodology': [
             '样本来自 data/历史账龄库.csv 的 35 家公司数字年份行（2022–2025），滚动使用 <=T 的历史数据计算迁徙率与前瞻因子。',
             '对照值来自 data/判分参考_公司披露值.csv（公开年报自披露综合计提率）；MAE 单位为百分点(pp)。',
-            '前瞻因子已启用显著性门槛：仅用先验训练对（s+1 ≤ T-1，排除评估年度 T 核销标签）并按公司代码对齐分子分母；有效年度对<3、缺少当期宏观数据或斜率 |t| 未超过双侧 5% 临界值时回退 1.0（M1=M0）。',
-            '行业均值基准 MAE = |同年行业披露均值 - 公司披露率|，作为“用行业均值预测”的朴素基线；M0 vs 行业均值列为 |M0 - 行业均值|，含义不同。',
+            '前瞻因子已启用显著性门槛：仅用先验训练对（s+1 ≤ T-1，排除评估年度 T 核销标签），归一化基准均值 ybar 也仅用 s ≤ T-1 已实现年度，并按公司代码对齐分子分母；有效年度对<3、缺少当期宏观数据或斜率 |t| 未超过双侧 5% 临界值时回退 1.0（M1=M0）。',
+            '行业均值基准 MAE = |同年行业披露均值 - 公司披露率|，行业均值采用留一法（剔除被预测公司自身披露值），避免答案进入基准；M0 vs 行业均值列为 |M0 - 行业均值|，含义不同。',
             '历史均值/历史核销率为当年实际核销/应收（流量口径），与公司披露综合计提率（存量口径）不可直接相减，故不输出历史均值基准 MAE 或“优于历史基准”结论，仅保留原始参考字段。',
             '这是当前代码口径的可复现实测结果；未随仓库附脚本的旧研究数字不引用、不混用。',
             '替代模型一：公司迁徙率向行业档位中位数收缩，权重 w=n/(n+2)（n 为公司可用相邻年度对数）；M0_shrunk 再按原损失率公式计算。',

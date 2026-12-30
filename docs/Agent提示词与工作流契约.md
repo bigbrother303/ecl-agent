@@ -65,7 +65,7 @@
 
 - 迁徙率：全样本/行业各档中位数（`<=T` 的历史年度对，严格不使用未来数据）；新公司若输入表含自身多年六档数据，可优先使用自身相邻年度迁徙率；
 - 历史损失率：`compute_loss_rates(m, 1.0)` -> `h`；`M0 = sum(余额_j * h_j) / ar_total`；
-- 前瞻因子：用 `s in [2021, T-1]` 的宏观景气 `Z_s` 与 `w_{s+1}/ar_s` 做 OLS；
+- 前瞻因子：用 `s in [2021, T-1]` 的宏观景气 `Z_s` 与 `w_{s+1}/ar_s` 做 OLS；归一化基准 `ybar` 只用 `s <= T-1` 的已实现年度，不使用评估年度 `T` 的核销标签；
   - 年度样本对 `< 3`、`T` 不在宏观时序中或缺少当期宏观 Z -> 因子 `1.0`（`fallback_reason` 标记原因）；
   - 否则计算双侧 5% t 临界值（按自由度 `df = n - 2` 查表，大自由度使用保守临界值）；若 `|t| < 临界值` -> `forward_factor = 1.0`（`forward_significant=false`，`forward_fallback='not_significant'`），仍保留 `beta/t/r2/n_years` 供界面与报告展示；
   - 仅当斜率显著时：`factor = min(2.0, max(0.5, yhat_T / ybar))`；
@@ -79,7 +79,7 @@
 - 先完成 B 阶段，C 才加载判分参考数据；
 - 优先匹配 `data/判分参考_公司披露值.csv`（或 `ECL_ANSWER_KEY` 指定的文件）中的 `disclosed_comp_rate`、`actual_writeoff`、`prov_page`；
 - 未收录时，若输入表自带 `disclosed_comp_rate`/`actual_writeoff`，使用输入值并标记 `disclosed_source='input'`；
-- 行业平均 = 同年判分参考数据中 `disclosed_comp_rate` 均值；
+- 行业平均 = 同年判分参考数据中 `disclosed_comp_rate` 的留一法均值（剔除被预测公司自身的披露值）；
 - 差异绝对值 > 3 个百分点进入复核工单；
 - **数据可见性说明**：`判分参考_公司披露值.csv` 来自公开年报，随仓库公开提供用于对比演示，不是加密秘密；A/B 的隔离是代码执行顺序与字段契约（B 不使用当期披露率，C 才加载判分参考文件），不是操作系统级隔离。严格盲测时请用 `ECL_ANSWER_KEY` 指向不在被测环境可读路径的文件。
 

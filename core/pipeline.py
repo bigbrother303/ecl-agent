@@ -364,9 +364,10 @@ def _aligned_year_totals(labels: pd.DataFrame, year: str) -> tuple[dict[str, flo
 
 
 def _forward_factor(labels: pd.DataFrame, macro: pd.DataFrame, T: int) -> dict:
-    """OLS 前瞻因子（严格先验训练对）。
+    """OLS 前瞻因子（严格先验：训练对与归一化基准均不使用评估年度 T 的标签）。
 
     - 只用已实现年度对 (Z_s, w_{s+1})，且 s+1 <= T-1（不把评估年度 T 的核销标签放入训练）；
+    - 归一化基准均值 ybar 只使用 s <= T-1 的已实现年度，排除评估年度 T 的核销/应收标签；
     - 分子/分母按公司代码取交集后聚合，避免新上市公司只进入分子或分母样本不一致；
     - 有效年度对不足 3 个、缺当期宏观或斜率 |t| 未超过双侧 5% 临界值时回退 1.0；
       仍保留 beta/t/r2/n_years 供诊断展示。
@@ -386,8 +387,9 @@ def _forward_factor(labels: pd.DataFrame, macro: pd.DataFrame, T: int) -> dict:
         if ar > 0 and pd.notna(wn):
             zs.append(Z)
             ys.append(float(wn) / float(ar))
+    # 严格先验：归一化基准只用 s <= T-1 的已实现年度，绝不读取评估年度 T 的核销标签
     past = []
-    for s in range(2021, T + 1):
+    for s in range(2021, T):
         ar_by, wo_by = _aligned_year_totals(labels, str(s))
         common = set(ar_by) & set(wo_by)
         ar = sum(ar_by[c] for c in common)
@@ -540,20 +542,25 @@ def _input_disclosures(rows: pd.DataFrame) -> dict:
 
 def agent_c_judge(results: list[dict], answer_key: pd.DataFrame, fallback: dict | None = None,
                  prefer_input: bool = False) -> list[dict]:
-    """Agent C：此时才读判分参考数据，逐条判卷 + 行业均值基准。
+    """Agent C：此时才读判分参考数据，逐条判卷 + 行业均值基准（留一法，剔除本公司自身披露值）。
 
     默认优先使用判分参考数据（35 家预置样本），未收录时用输入表自带披露值；
     prefer_input=True（证据工作区）时优先使用用户确认/输入提供的披露值，
     disclosed_source 仍为 'input'，其余字段与默认口径一致。
     """
     ak_by_key = {}
-    year_vals: dict[str, list[float]] = {}
+    year_vals: dict[str, list[tuple[str, float]]] = {}
     for _, ak_row in answer_key.iterrows():
         key = (str(ak_row.get('code')), str(ak_row.get('year')))
         ak_by_key.setdefault(key, ak_row)
         if pd.notna(ak_row.get('disclosed_comp_rate')):
-            year_vals.setdefault(str(ak_row.get('year')), []).append(float(ak_row['disclosed_comp_rate']))
-    ind_avg_by_year = {y: sum(vs) / len(vs) for y, vs in year_vals.items() if vs}
+            year_vals.setdefault(str(ak_row.get('year')), []).append(
+                (str(ak_row.get('code')), float(ak_row['disclosed_comp_rate'])))
+
+    def industry_avg_loo(year: str, code: str) -> float | None:
+        """同年行业披露均值（留一法：剔除被预测公司自身披露值，避免答案进基准）。"""
+        vals = [v for c, v in year_vals.get(year, []) if c != code]
+        return sum(vals) / len(vals) if vals else None
 
     out = []
     for r in results:
@@ -581,7 +588,7 @@ def agent_c_judge(results: list[dict], answer_key: pd.DataFrame, fallback: dict 
             src = 'input'
         if fb.get('wo') is not None and (prefer_input or wo is None):
             wo = fb['wo']
-        ind_avg = ind_avg_by_year.get(str(r['year']))
+        ind_avg = industry_avg_loo(str(r['year']), str(r['code']))
         r2 = dict(r)
         r2.update({
             'disclosed_rate': disc,

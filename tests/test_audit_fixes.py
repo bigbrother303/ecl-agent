@@ -315,13 +315,19 @@ def test_security_headers_and_download_boundary(api_server):
     assert code == 200 and body == b'PK\x03\x04test'
 
 
-def test_local_llm_reserved_name_and_rollback_and_log(tmp_path, monkeypatch):
+def test_local_llm_reserved_model_names(tmp_path, monkeypatch):
     monkeypatch.delenv('ECL_LLAMA_SERVER', raising=False)
     wd = tmp_path / 'w'
     for bad in ('CON.gguf', 'nul.gguf', 'COM1.gguf'):
         with pytest.raises(ValueError):
             ll.model_import_target(wd, bad)
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='假 llama-server 以 POSIX 可执行脚本测试')
+def test_local_llm_start_rollback_and_log(tmp_path, monkeypatch):
     # 启动后配置保存异常：进程被杀掉、状态清理、原配置恢复
+    monkeypatch.delenv('ECL_LLAMA_SERVER', raising=False)
+    wd = tmp_path / 'w'
     ll.reset_state()
     slow = tmp_path / 'slow.py'
     slow.write_text('#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n', encoding='utf-8')
@@ -456,6 +462,74 @@ def test_forward_factor_prior_pairs_and_company_alignment():
     assert r1.get('beta') == r3.get('beta') and r1.get('n_years') == r3.get('n_years')
 
 
+def test_forward_factor_ybar_uses_strict_prior_years_only():
+    # 构造斜率高度显著的 4 对训练样本（T=2026，训练对 s=2021..2024），
+    # 验证归一化基准 ybar 不读取评估年度 T 的核销标签。
+    macro = pd.DataFrame([
+        {'period': str(y), 'pmi_期末月': 50.0 + 10.0 * (y - 2020), '挖掘机销量同比_pct': 0.0}
+        for y in range(2021, 2027)
+    ])
+
+    def make_labels(extra_2026=0.0):
+        rows = []
+        for code, ar in (('A', 1000.0), ('B', 2000.0)):
+            for y in range(2021, 2027):
+                rate = 0.02 + 0.005 * ((y - 1) - 2020)
+                if code == 'B':
+                    rate += 0.0005
+                if y == 2026:
+                    rate += extra_2026
+                rows.append({'code': code, 'year': str(y), 'ar_total': ar,
+                             'actual_writeoff': ar * rate})
+        return pd.DataFrame(rows)
+
+    base = pipeline._forward_factor(make_labels(), macro, 2026)
+    changed = pipeline._forward_factor(make_labels(extra_2026=0.5), macro, 2026)
+    assert base['significant'] is True and base['reg_done'] is True
+    assert base['forward_factor'] != 1.0
+    # 修改评估年度 2026 的核销标签，不得改变因子（旧实现会把 2026 计入 ybar 导致因子变化）
+    assert changed['forward_factor'] == pytest.approx(base['forward_factor'], abs=1e-12)
+    assert changed['beta'] == pytest.approx(base['beta'], abs=1e-12)
+    # Huber 对照同样遵循严格先验 ybar
+    h1 = backtest._huber_forward_factor(make_labels(), macro, 2026)
+    h2 = backtest._huber_forward_factor(make_labels(extra_2026=0.5), macro, 2026)
+    assert h1['robust_factor'] != 1.0
+    assert h2['robust_factor'] == pytest.approx(h1['robust_factor'], abs=1e-12)
+    assert h2['robust_beta'] == pytest.approx(h1['robust_beta'], abs=1e-12)
+
+
+def test_industry_average_leaves_out_own_disclosure():
+    answer_key = pd.DataFrame([
+        {'code': 'A', 'year': '2024', 'disclosed_comp_rate': 0.10},
+        {'code': 'B', 'year': '2024', 'disclosed_comp_rate': 0.20},
+        {'code': 'C', 'year': '2024', 'disclosed_comp_rate': 0.30},
+        {'code': 'A', 'year': '2025', 'disclosed_comp_rate': 0.40},
+    ])
+    def _res(code, year, rate):
+        return {'code': code, 'year': year, 'm0_rate': rate, 'm1_rate': rate,
+                'hist_mean_rate': rate}
+
+    results = [
+        _res('A', '2024', 0.1),
+        _res('B', '2024', 0.2),
+        _res('C', '2024', 0.3),
+        _res('D', '2024', 0.1),  # 不在参考库，保留全量同年均值
+        _res('A', '2025', 0.4),  # 同年仅剩自身，留一后无基准
+    ]
+    out = {r['code'] + r['year']: r for r in pipeline.agent_c_judge(results, answer_key)}
+    assert out['A2024']['industry_avg_rate'] == pytest.approx(0.25)
+    assert out['B2024']['industry_avg_rate'] == pytest.approx(0.20)
+    assert out['C2024']['industry_avg_rate'] == pytest.approx(0.15)
+    assert out['D2024']['industry_avg_rate'] == pytest.approx(0.20)
+    assert out['A2025']['industry_avg_rate'] is None
+    # 留一法性质：修改 A 自身披露值不影响 A 的行业均值，但会改变 B 的行业均值
+    ak2 = answer_key.copy()
+    ak2.loc[(ak2['code'] == 'A') & (ak2['year'] == '2024'), 'disclosed_comp_rate'] = 0.99
+    out2 = {r['code'] + r['year']: r for r in pipeline.agent_c_judge(results, ak2)}
+    assert out2['A2024']['industry_avg_rate'] == pytest.approx(0.25)
+    assert out2['B2024']['industry_avg_rate'] == pytest.approx((0.99 + 0.30) / 2)
+
+
 def test_source_entity_mismatch_is_flagged(tmp_path):
     a = tmp_path / '甲.txt'
     b = tmp_path / '乙.txt'
@@ -494,12 +568,15 @@ def test_poppler_fetch_extract_and_tool_lookup(tmp_path, monkeypatch):
     assert (out / 'pdftoppm.exe').read_bytes() == b'bin2'
     assert (out / 'foo.dll').is_file() and (out / 'COPYING').is_file()
     assert not (out / 'ignore.exe').exists()
-    # 运行时优先使用 ECL_POPPLER_DIR
+    # 运行时优先使用 ECL_POPPLER_DIR（Windows 存在 .exe 时优先返回 .exe）
     for name in ('pdftotext', 'pdftoppm'):
         p = out / name
-        p.write_text('#!/bin/sh\n'); p.chmod(0o755)
+        p.write_text('#!/bin/sh\n')
+        if os.name != 'nt':
+            p.chmod(0o755)
     monkeypatch.setenv('ECL_POPPLER_DIR', str(out))
-    assert ws._pdf_tool('pdftotext') == str(out / 'pdftotext')
+    expected = out / ('pdftotext.exe' if os.name == 'nt' else 'pdftotext')
+    assert ws._pdf_tool('pdftotext') == str(expected)
 
 
 def test_poppler_and_pillow_licenses_present():

@@ -102,11 +102,11 @@ def test_backtest_metrics_and_no_lookahead_smoke():
     assert s['n'] == 124 and s['matched'] == 124
     assert s['mae_m0_pp'] == pytest.approx(4.8203, abs=1e-4)
     assert s['mae_m1_pp'] == pytest.approx(4.8203, abs=1e-4)
-    assert s['mae_industry_pp'] == pytest.approx(6.3270, abs=1e-3)
+    assert s['mae_industry_pp'] == pytest.approx(6.5199, abs=1e-3)
     assert s['mae_hist_pp'] is None and s['mae_improvement_vs_hist_pct'] is None
     assert s['corr_m0_disclosed'] == pytest.approx(0.8827, abs=1e-4)
     assert s['mae_m0_shrunk_pp'] == pytest.approx(3.7754, abs=1e-3)
-    assert s['mae_robust_m1_pp'] == pytest.approx(4.5852, abs=1e-3)
+    assert s['mae_robust_m1_pp'] == pytest.approx(4.7684, abs=1e-3)
     assert s['n_significant_years'] == 0 and s['n_fallback_years'] == s['n']
     assert len(res['by_year']) == 4
     assert all(c['year'].isdigit() for c in res['cases'])
